@@ -1,0 +1,15 @@
+{
+  "name": "review-loop",
+  "nodes": [
+    { "id": "plan", "title": "Plan", "goal": "Write a short plan.", "x": 0, "y": 0, "kind": "agent", "details": {} },
+    { "id": "build", "title": "Build", "goal": "Do what the plan says.", "x": 320, "y": 0, "kind": "agent", "details": {} },
+    { "id": "review", "title": "Review", "goal": "Check the result.", "x": 640, "y": 0, "kind": "agent", "details": {} },
+    { "id": "ship", "title": "Ship", "goal": "Summarise what was done.", "x": 960, "y": 0, "kind": "agent", "details": {} }
+  ],
+  "edges": [
+    { "id": "e1", "from": "plan", "to": "build", "label": "", "loop": false },
+    { "id": "e2", "from": "build", "to": "review", "label": "", "loop": false },
+    { "id": "e3", "from": "review", "to": "ship", "label": "approved", "loop": false },
+    { "id": "e4", "from": "review", "to": "build", "label": "changes requested", "loop": true, "maxRetries": 3 }
+  ]
+}

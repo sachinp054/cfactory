@@ -1,0 +1,477 @@
+//! Starting the processes that do a step.
+//!
+//! The tools of the factory: one folder each in tools/, with a tool.json saying how to call it.
+
+use crate::Halt;
+use crate::orders::Settings;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    pub timeout_seconds: f64,
+    /// How long one small task may take.
+    #[serde(default = "quarter_hour")]
+    pub task_timeout_seconds: f64,
+    /// For a level, the tools to try and in which order; all of them, as listed, for a level not here.
+    #[serde(default)]
+    pub order: HashMap<String, Vec<String>>,
+    pub tools: Vec<Tool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tool {
+    pub name: String,
+    pub command: Vec<String>,
+    pub model_flag: String,
+    #[serde(default)]
+    pub models: HashMap<String, String>,
+    pub exhausted: String,
+    /// How to read what the tool prints; plain text when not said.
+    #[serde(default)]
+    pub output: String,
+    /// The option that allows a shell command without asking, if the tool has one.
+    #[serde(default)]
+    pub allow_flag: String,
+}
+
+fn quarter_hour() -> f64 {
+    900.0
+}
+
+/// Which tool and model gave a reply.
+pub struct Used {
+    pub tool: String,
+    pub model: String,
+}
+
+/// The model that did most of a Claude reply, as its result line says.
+fn model_in(printed: &str) -> Option<String> {
+    let result = printed.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["type"] == "result")?;
+    let tokens = |u: &Value| u["outputTokens"].as_u64().unwrap_or(0);
+    result["modelUsage"].as_object()?.iter().max_by_key(|(_, u)| tokens(u)).map(|(model, _)| model.clone())
+}
+
+/// A program with its arguments, or one line for the shell.
+pub enum Run<'a> {
+    Args(&'a [String]),
+    Shell(&'a str),
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// Each step runs in its own session, so Ctrl-C would leave it running: take it down with us.
+pub fn watch_for_interrupts() {
+    let handler = interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+        if libc::signal(libc::SIGHUP, handler) == libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN); // started to outlive its terminal
+        }
+    }
+}
+
+/// Run to the end unless stop() turns true. Returns the exit code and everything printed.
+pub fn execute(run: Run, project: &Path, log: &Path, stop: &dyn Fn() -> bool, timeout: f64, text: &str) -> Result<(i32, String), Halt> {
+    let given = log.with_extension("in");
+    fs::write(&given, text)?;
+    let out = fs::File::create(log)?;
+    let mut command = match run {
+        Run::Args(args) => {
+            let mut command = Command::new(&args[0]);
+            command.args(&args[1..]);
+            command
+        }
+        Run::Shell(line) => {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", line]);
+            command
+        }
+    };
+    // A tool that only answers at the end may keep what it did beside the log.
+    command.env("CFACTORY_LOG", log);
+    command.current_dir(project).stdin(Stdio::from(fs::File::open(&given)?)).stdout(out.try_clone()?).stderr(out);
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    let halt = loop {
+        if let Some(status) = child.try_wait()? {
+            let code = status.code().unwrap_or_else(|| -status.signal().unwrap_or(1));
+            return Ok((code, String::from_utf8_lossy(&fs::read(log)?).into_owned()));
+        }
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            break Halt::Broken("interrupted".into());
+        }
+        if stop() {
+            break Halt::Stopped;
+        }
+        if Instant::now() > deadline {
+            break Halt::Failed(format!("took longer than {timeout:.0} seconds"));
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    child.wait()?;
+    Err(halt)
+}
+
+fn installed(program: &str) -> bool {
+    let runs = |p: PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if program.contains('/') {
+        return runs(program.into());
+    }
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|folder| runs(folder.join(program))))
+}
+
+/// (succeeded, the reply, where to look for the "out of credit" words)
+fn read_reply(tool: &Tool, code: i32, printed: String) -> (bool, String, String) {
+    if tool.output != "claude-stream" {
+        return (code == 0, printed.clone(), printed);
+    }
+    let (mut result, mut failed, mut said) = (None, false, String::new());
+    for line in printed.lines() {
+        match serde_json::from_str::<Value>(line) {
+            Ok(event) if event["type"] == "result" => {
+                result = event["result"].as_str().map(String::from);
+                failed = event["is_error"] == true;
+            }
+            Ok(event) if event.is_object() => {}
+            _ => said = said + line + "\n",
+        }
+    }
+    let ok = code == 0 && !failed && result.is_some();
+    let reply = result.unwrap_or_default();
+    (ok, reply.clone(), said + &reply)
+}
+
+/// The reply of the first installed AI tool that manages it: one that fails for any reason is passed over.
+pub fn ask(
+    config: &Config,
+    level: &str,
+    allowed: &[String],
+    prompt: &str,
+    project: &Path,
+    log: &Path,
+    stop: &dyn Fn() -> bool,
+    note: &mut dyn FnMut(&str) -> Result<(), Halt>,
+) -> Result<(String, Used), Halt> {
+    let mut tools: Vec<&Tool> = match config.order.get(level) {
+        Some(names) => names.iter().filter_map(|name| config.tools.iter().find(|t| &t.name == name)).collect(),
+        None => config.tools.iter().collect(),
+    };
+    tools.retain(|t| installed(&t.command[0]));
+    if tools.is_empty() {
+        return Err(Halt::Failed("no AI tool is installed".into()));
+    }
+    // Why the last tool that broke did; running out of credit is not breaking.
+    let mut broke = None;
+    for (at, tool) in tools.iter().enumerate() {
+        // The next tool writes over this log, so one that is passed over has its own copy kept.
+        let kept = (at + 1 < tools.len()).then(|| PathBuf::from(format!("{}.{}", log.display(), tool.name)));
+        let file = kept.as_deref().unwrap_or(log).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut command = tool.command.clone();
+        if let Some(model) = tool.models.get(level) {
+            let at = command.len().min(2);
+            command.splice(at..at, [tool.model_flag.clone(), model.clone()]);
+        }
+        if !tool.allow_flag.is_empty() && !allowed.is_empty() {
+            command.push(tool.allow_flag.clone()); // last, as it takes every argument after it
+            command.extend(allowed.iter().map(|line| format!("Bash({line})")));
+        }
+        let why = match execute(Run::Args(&command), project, log, stop, config.timeout_seconds, prompt) {
+            Ok((code, printed)) => {
+                let model = model_in(&printed).or_else(|| tool.models.get(level).cloned()).unwrap_or_default();
+                let (ok, reply, said) = read_reply(tool, code, printed);
+                if ok {
+                    return Ok((reply, Used { tool: tool.name.clone(), model }));
+                }
+                let exhausted = regex::RegexBuilder::new(&tool.exhausted)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| Halt::Broken(format!("bad \"exhausted\" pattern for {}: {e}", tool.name)))?;
+                (!exhausted.is_match(tail(&said, 2000))).then(|| {
+                    let how = if code == 0 { "reported an error".into() } else { format!("failed with exit code {code}") };
+                    format!("{} {how}; see {file}", tool.name)
+                })
+            }
+            Err(Halt::Failed(why)) => Some(format!("{}: {why}", tool.name)), // it hung
+            Err(other) => return Err(other),
+        };
+        broke = why.or(broke);
+        if let Some(kept) = kept {
+            fs::copy(log, kept)?;
+        }
+        note(&tool.name)?;
+    }
+    Err(broke.map_or(Halt::OutOfCredit, Halt::Failed))
+}
+
+/// The last `count` characters.
+pub fn tail(text: &str, count: usize) -> &str {
+    match text.char_indices().rev().nth(count - 1) {
+        Some((start, _)) => &text[start..],
+        None => text,
+    }
+}
+
+/// (outcome, summary) from the last JSON object of a reply, or None when it is not a valid one.
+pub fn answer(reply: &str, allowed: &[String]) -> Option<(String, String, Value)> {
+    for (start, _) in reply.rmatch_indices('{') {
+        let Some(Ok(found)) = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<Value>().next() else {
+            continue;
+        };
+        if found.get("outcome").is_none() {
+            continue;
+        }
+        // A numbered choice may come back as a number or as text.
+        let outcome = found["outcome"].as_u64().map(|n| n.to_string()).or_else(|| found["outcome"].as_str().map(str::to_string))?;
+        let summary = found.get("summary")?.as_str()?.to_string();
+        if allowed.is_empty() {
+            return Some((outcome, summary, found));
+        }
+        let wanted = outcome.trim().to_lowercase();
+        let numbered = || wanted.trim_end_matches('.').parse::<usize>().ok().and_then(|n| allowed.get(n.checked_sub(1)?));
+        return allowed.iter().find(|a| a.to_lowercase() == wanted).or_else(numbered).map(|a| (a.clone(), summary, found.clone()));
+    }
+    None
+}
+
+#[derive(Deserialize)]
+pub struct FactoryTool {
+    #[serde(skip)]
+    pub name: String,
+    #[serde(skip)]
+    pub folder: PathBuf,
+    pub makes: String,
+    /// A shell line. It finds its folder in $TOOL and commands.sh in $COMMANDS; what to make comes in other variables.
+    pub command: String,
+    /// What must be in its folder.
+    #[serde(default)]
+    pub needs: Vec<String>,
+    #[serde(default)]
+    pub limits: String,
+    #[serde(default)]
+    pub speed: String,
+}
+
+impl FactoryTool {
+    /// "ready", or what is not there.
+    pub fn state(&self) -> String {
+        match self.needs.iter().find(|n| !self.folder.join(n).exists()) {
+            Some(missing) => format!("missing {missing}"),
+            None => "ready".into(),
+        }
+    }
+}
+
+pub fn factory_tools(settings: &Settings) -> Result<Vec<FactoryTool>, Halt> {
+    let mut tools = Vec::new();
+    for folder in fs::read_dir(&settings.tools).into_iter().flatten().flatten().map(|e| e.path()) {
+        let file = folder.join("tool.json");
+        let Ok(text) = fs::read_to_string(&file) else { continue };
+        let mut tool: FactoryTool = serde_json::from_str(&text).map_err(|e| Halt::Broken(format!("{}: {e}", file.display())))?;
+        tool.name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        tool.folder = folder;
+        tools.push(tool);
+    }
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(tools)
+}
+
+/// What agents are told about the tools.
+pub fn tool_listing(settings: &Settings) -> Result<String, Halt> {
+    let lines: Vec<String> = factory_tools(settings)?
+        .iter()
+        .map(|t| {
+            let about = [&t.makes, &t.limits, &t.speed].into_iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("; ");
+            let state = t.state();
+            format!("- {}: {about}{}", t.name, if state == "ready" { String::new() } else { format!(" (not usable: {state})") })
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("\n## Tools of this factory\nSteps that are commands run these; you do not.\n{}\n", lines.join("\n")))
+}
+
+/// Runs a tool here, with what it is to make in the environment, and gives its exit code.
+pub fn run_tool(settings: &Settings, name: &str) -> Result<i32, Halt> {
+    let tool =
+        factory_tools(settings)?.into_iter().find(|t| t.name == name).ok_or_else(|| Halt::Refused(format!("No tool called {name}")))?;
+    let state = tool.state();
+    if state != "ready" {
+        return Err(Halt::Refused(format!("The {name} tool is not ready: {state} in {}", tool.folder.display())));
+    }
+    let done = Command::new("/bin/sh").arg("-c").arg(&tool.command).env("TOOL", &tool.folder).env("COMMANDS", settings.shell()).status()?;
+    Ok(done.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Scratch;
+
+    fn run(folder: &Scratch, line: &str, stop: &dyn Fn() -> bool, timeout: f64) -> Result<(i32, String), Halt> {
+        execute(Run::Shell(line), &folder.0, &folder.0.join("a.log"), stop, timeout, "")
+    }
+
+    #[test]
+    fn stop_and_timeout_kill_everything_the_step_started() {
+        let folder = Scratch::new();
+        let line = "sleep 30 & echo $! > child; wait";
+        assert!(matches!(run(&folder, line, &|| folder.0.join("child").exists(), 20.0), Err(Halt::Stopped)));
+        let child: libc::pid_t = fs::read_to_string(folder.0.join("child")).unwrap().trim().parse().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert_ne!(unsafe { libc::kill(child, 0) }, 0, "the grandchild is still alive");
+        assert!(matches!(run(&folder, "sleep 30", &|| false, 0.3), Err(Halt::Failed(why)) if why == "took longer than 0 seconds"));
+    }
+
+    #[test]
+    fn the_next_tool_takes_over_when_credit_runs_out() {
+        let folder = Scratch::new();
+        let tools = [folder.tool("first", "echo 'Usage Limit reached'; exit 1"), folder.tool("second", "echo \"$@\"")];
+        let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
+        let (mut spent, log) = (Vec::new(), folder.0.join("a.log"));
+        let mut note = |tool: &str| {
+            spent.push(tool.to_string());
+            Ok(())
+        };
+        let reply = ask(&config, "strong", &[], "do it", &folder.0, &log, &|| false, &mut note).unwrap().0;
+        assert_eq!((reply.trim(), spent), ("- --model big", vec!["first".to_string()]));
+    }
+
+    #[test]
+    fn a_tool_that_breaks_or_hangs_is_passed_over() {
+        let folder = Scratch::new();
+        for broken in ["echo boom; exit 1", "sleep 30"] {
+            let tools = [folder.tool("first", broken), folder.tool("second", "echo saved")];
+            let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 1, "tools": tools})).unwrap();
+            let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+            assert_eq!(reply.trim(), "saved", "{broken}");
+            assert!(folder.0.join("a.log.first").exists(), "what the broken one said is kept");
+        }
+    }
+
+    #[test]
+    fn no_credit_anywhere_and_other_errors_are_told_apart() {
+        let folder = Scratch::new();
+        let ask_one = |script: &str| {
+            let config: Config =
+                serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": [folder.tool("only", script)]})).unwrap();
+            ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).map(|(reply, _)| reply)
+        };
+        assert!(matches!(ask_one("echo 'usage limit reached'; exit 1"), Err(Halt::OutOfCredit)));
+        assert!(matches!(ask_one("echo boom; exit 1"), Err(Halt::Failed(why)) if why == "only failed with exit code 1; see a.log"));
+    }
+
+    #[test]
+    fn each_level_tries_its_own_tools_in_its_own_order() {
+        let folder = Scratch::new();
+        let tools = [folder.tool("first", "echo from-first"), folder.tool("second", "echo from-second")];
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "order": {"fast": ["second", "first"]}, "tools": tools}))
+                .unwrap();
+        let asked = |level: &str| ask(&config, level, &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+        assert_eq!((asked("fast").trim(), asked("standard").trim()), ("from-second", "from-first"));
+    }
+
+    #[test]
+    fn allowed_commands_go_last_and_only_to_a_tool_that_takes_them() {
+        let folder = Scratch::new();
+        let commands = ["npm test".to_string(), "make".to_string()];
+        for (flag, printed) in [("--allow", "- --model big --allow Bash(npm test) Bash(make)"), ("", "- --model big")] {
+            let mut tool = folder.tool("only", "echo \"$@\"");
+            tool["allowFlag"] = flag.into();
+            let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": [tool]})).unwrap();
+            let reply = ask(&config, "strong", &commands, "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+            assert_eq!(reply.trim(), printed);
+        }
+    }
+
+    #[test]
+    fn a_stream_gives_its_result_line_as_the_reply() {
+        let folder = Scratch::new();
+        let ask_one = |script: &str| {
+            let mut tool = folder.tool("only", script);
+            tool["output"] = "claude-stream".into();
+            let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": [tool]})).unwrap();
+            ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).map(|(reply, _)| reply)
+        };
+        // Words in earlier lines must not count as running out of credit.
+        let chatter = r#"echo '{"type":"assistant","text":"usage limit"}'; "#;
+        let done = r#"echo '{"type":"result","is_error":false,"result":"all good"}'"#;
+        assert_eq!(ask_one(&format!("{chatter}{done}")).unwrap(), "all good");
+        let error = r#"echo '{"type":"result","is_error":true,"result":"boom"}'"#;
+        assert!(matches!(ask_one(&format!("{chatter}{error}")), Err(Halt::Failed(_))));
+        assert!(matches!(ask_one(chatter), Err(Halt::Failed(_))), "no result line");
+        let spent = r#"echo '{"type":"result","is_error":true,"result":"Claude AI usage limit reached"}'; exit 1"#;
+        assert!(matches!(ask_one(spent), Err(Halt::OutOfCredit)));
+        assert!(matches!(ask_one("echo 'usage limit reached'; exit 1"), Err(Halt::OutOfCredit)));
+    }
+
+    #[test]
+    fn the_reply_is_the_last_json_line_with_an_outcome() {
+        let allowed = vec!["Yes".to_string(), "no".to_string()];
+        let reply = "work {\"a\": 1}\n{\"outcome\": \" yes \", \"summary\": \"ok {x}\"}";
+        let read = |reply: &str| answer(reply, &allowed).map(|(outcome, summary, _)| (outcome, summary));
+        assert_eq!(read(reply), Some(("Yes".into(), "ok {x}".into())));
+        assert_eq!(read("{\"outcome\": \"2\", \"summary\": \"\"}"), Some(("no".into(), String::new())));
+        assert_eq!(read("{\"outcome\": 2, \"summary\": \"\"}"), Some(("no".into(), String::new())));
+        for invalid in [
+            "{\"outcome\": 3, \"summary\": \"\"}",
+            "{\"outcome\": \"3\",\"summary\": \"\"}",
+            "nonsense",
+            "{\"outcome\": \"maybe\", \"summary\": \"\"}",
+            "{\"outcome\": \"yes\"}",
+        ] {
+            assert_eq!(read(invalid), None, "{invalid}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tools_tests {
+    use super::*;
+    use crate::testing::Scratch;
+
+    #[test]
+    fn a_tool_runs_from_its_folder_only_when_all_it_needs_is_there() {
+        let folder = Scratch::new();
+        let tool = folder.0.join("tools/say");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("tool.json"), r#"{"makes": "a note", "command": "cp \"$TOOL/model\" \"$TOOL/out\"", "needs": ["model"]}"#)
+            .unwrap();
+        let settings = folder.settings();
+        assert!(matches!(run_tool(&settings, "say"), Err(Halt::Refused(why)) if why.contains("missing model")));
+        assert!(tool_listing(&settings).unwrap().contains("- say: a note (not usable: missing model)"));
+        fs::write(tool.join("model"), "weights").unwrap();
+        assert_eq!(run_tool(&settings, "say").unwrap(), 0);
+        assert_eq!(fs::read_to_string(tool.join("out")).unwrap(), "weights");
+    }
+}

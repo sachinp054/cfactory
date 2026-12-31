@@ -1,0 +1,288 @@
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  font-family: system-ui, sans-serif;
+}
+#root {
+  display: flex;
+  flex-direction: column;
+}
+header {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #ddd;
+  align-items: center;
+  font-size: 13px;
+}
+.split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.board {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+}
+.prompt {
+  width: 44%;
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 10px 16px 90px;
+  border-left: 1px solid #ddd;
+  font-size: 13px;
+}
+.prompt nav {
+  display: flex;
+  gap: 8px;
+}
+.prompt h3 {
+  font-size: 14px;
+  margin: 18px 0 6px;
+}
+.prompt label {
+  display: block;
+  margin-bottom: 8px;
+  color: #666;
+  font-size: 11px;
+}
+.prompt textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 2px;
+  font:
+    13px/1.4 system-ui,
+    sans-serif;
+  resize: vertical;
+}
+.prompt pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 12px;
+  color: #444;
+}
+.tasks {
+  width: 260px;
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 10px 12px 90px;
+  border-left: 1px solid #ddd;
+  font-size: 13px;
+}
+.tasks h2 {
+  font-size: 14px;
+  margin: 4px 0 8px;
+}
+.tasks ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.tasks li {
+  padding: 5px 0;
+  border-bottom: 1px solid #eee;
+}
+.tasks li.done b {
+  color: #2e7d32;
+}
+.tasks li.failed b {
+  color: #c62828;
+}
+.tasks small {
+  display: block;
+  color: #777;
+  font-size: 11px;
+}
+.split:not(.alone) ~ footer {
+  left: 28%;
+} /* centred under the drawing */
+.react-flow {
+  --xy-edge-stroke: #555;
+}
+.react-flow__handle {
+  width: 14px;
+  height: 14px;
+  background: #fff;
+  border: 2px solid #222;
+}
+.react-flow__handle::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+} /* easy to grab */
+.hint {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  color: #777;
+  font-size: 15px;
+}
+.hint.top {
+  bottom: auto;
+  padding-top: 14px;
+}
+.step {
+  width: 220px;
+  box-sizing: border-box;
+  padding: 14px 12px;
+  border: 1.5px solid #222;
+  border-radius: 12px;
+  background: #fff;
+  font-size: 12px;
+  text-align: center;
+}
+.step.selected {
+  border-color: #4c6ef5;
+  box-shadow: 0 0 0 2px #4c6ef533;
+}
+.step .title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 1.3em;
+}
+.text.empty {
+  color: #aaa;
+  font-weight: 400;
+}
+.step input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  text-align: center;
+}
+.label {
+  position: absolute;
+  pointer-events: all;
+  background: #fff;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.label input {
+  font: inherit;
+  width: 140px;
+}
+/* A selected arrow is raised; its label must stay above it to be edited. */
+.react-flow__edgelabel-renderer {
+  z-index: 1001;
+}
+footer {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 12px;
+  border: 1px solid #ddd;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 4px 16px #0001;
+  font-size: 13px;
+  z-index: 10;
+  white-space: nowrap;
+}
+footer input {
+  width: 260px;
+}
+.pill {
+  padding: 2px 10px;
+  border-radius: 99px;
+  background: #eee;
+}
+.pill.running,
+.step.running {
+  background: #fff3bf;
+}
+.pill.completed,
+.step.done {
+  background: #d3f9d8;
+}
+.pill.paused,
+.step.paused {
+  background: #dbe4ff;
+}
+.pill.failed,
+.step.failed {
+  background: #ffe3e3;
+}
+.step.queued {
+  border-style: dashed;
+}
+.step.file {
+  border-style: dashed;
+  background: #f4f5f7;
+}
+.react-flow__edge.dotted .react-flow__edge-path {
+  stroke-dasharray: 2 6;
+  stroke-linecap: round;
+  stroke-width: 1.5;
+}
+.state {
+  font-size: 10px;
+  color: #666;
+  margin-top: 4px;
+}
+.react-flow__edge.active .react-flow__edge-path {
+  stroke: #f08c00;
+  stroke-width: 2.5;
+}
+.badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: #fff3bf;
+  white-space: nowrap;
+}
+.veil {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #0003;
+  z-index: 2000;
+  font-size: 13px;
+}
+.questions,
+.veil p {
+  background: #fff;
+  border-radius: 12px;
+  padding: 16px 20px;
+  box-shadow: 0 8px 32px #0003;
+}
+.questions {
+  width: 420px;
+  max-height: 80vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.questions label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.questions small {
+  color: #666;
+}
+.questions div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

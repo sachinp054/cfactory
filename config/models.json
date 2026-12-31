@@ -1,0 +1,68 @@
+{
+  "timeoutSeconds": 7200,
+  "taskTimeoutSeconds": 900,
+  "order": {
+    "local": ["local-quick", "agy", "codex", "claude"],
+    "fast": ["agy", "codex", "claude", "local"],
+    "standard": ["codex", "claude", "agy", "local"],
+    "strong": ["claude", "codex", "agy", "local"]
+  },
+  "tools": [
+    {
+      "name": "claude",
+      "command": [
+        "claude",
+        "-p",
+        "--permission-mode",
+        "acceptEdits",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--allowedTools",
+        "WebSearch"
+      ],
+      "output": "claude-stream",
+      "allowFlag": "--allowedTools",
+      "modelFlag": "--model",
+      "models": { "local": "haiku", "fast": "haiku", "standard": "sonnet", "strong": "opus" },
+      "exhausted": "usage limit|credit balance|rate limit|quota"
+    },
+    {
+      "name": "codex",
+      "command": ["config/commands.sh", "codex"],
+      "modelFlag": "--model",
+      "models": { "local": "gpt-6-luna", "fast": "gpt-6-luna", "standard": "gpt-6.2-sol", "strong": "gpt-6.3-astra" },
+      "exhausted": "usage limit|insufficient_quota|rate limit|quota"
+    },
+    {
+      "name": "agy",
+      "command": ["config/commands.sh", "agy"],
+      "modelFlag": "--model",
+      "models": {
+        "local": "gemini-helium-low",
+        "fast": "gemini-helium-low",
+        "standard": "gemini-helium-medium",
+        "strong": "gemini-4-carbon-high"
+      },
+      "exhausted": "quota|resource_exhausted|rate limit|no output produced"
+    },
+    {
+      "name": "local-quick",
+      "command": ["config/commands.sh", "local_quick"],
+      "output": "claude-stream",
+      "allowFlag": "--allowedTools",
+      "modelFlag": "--model",
+      "models": {},
+      "exhausted": "a^"
+    },
+    {
+      "name": "local",
+      "command": ["config/commands.sh", "local"],
+      "output": "claude-stream",
+      "allowFlag": "--allowedTools",
+      "modelFlag": "--model",
+      "models": {},
+      "exhausted": "a^"
+    }
+  ]
+}

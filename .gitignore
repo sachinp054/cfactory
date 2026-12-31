@@ -1,0 +1,14 @@
+.DS_Store
+*.log
+*.local
+*.history.jsonl
+.cfactory/
+target/
+node_modules/
+dist/
+/ui/canvas/src-tauri/gen/
+# Yours alone: your workflows and what they have learnt.
+/workflows/
+# The programs, models and recordings of tools stay on this Mac; only what each tool is gets committed.
+/tools/*/*
+!/tools/*/tool.json

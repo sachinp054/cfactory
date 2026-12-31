@@ -1,0 +1,14 @@
+[package]
+name = "cfactory"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ratatui = "0.30"
+unicode-width = "0.2"
+regex = "1"
+chrono = "0.4"
+libc = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }

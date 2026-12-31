@@ -1,0 +1,14 @@
+{
+  "makes": "a picture from a text prompt, or one with the same people as reference pictures",
+  "command": "sh \"$COMMANDS\" image",
+  "needs": [
+    "model/text_encoder",
+    "model/transformer",
+    "model/vae",
+    "model-klein/transformer",
+    "model-klein/text_encoder",
+    "model-klein/vae"
+  ],
+  "limits": "square 1024x1024, wide 1280x704 or tall 704x1280",
+  "speed": ""
+}

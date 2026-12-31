@@ -1,0 +1,7 @@
+{
+  "makes": "the words spoken in a sound file",
+  "command": "sh \"$COMMANDS\" transcribe",
+  "needs": ["model/config.json", "model/weights.safetensors"],
+  "limits": "English",
+  "speed": ""
+}

@@ -1,0 +1,7 @@
+{
+  "makes": "speech in your own voice from a text file",
+  "command": "sh \"$COMMANDS\" voice",
+  "needs": [".venv/bin/mlx_audio.tts.generate", "model-bf16/config.json", "sample.m4a", "sample.txt"],
+  "limits": "sample.m4a is you reading sample.txt, about 30 seconds",
+  "speed": ""
+}

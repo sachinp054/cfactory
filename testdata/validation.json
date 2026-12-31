@@ -1,0 +1,12 @@
+[
+  { "case": "a chain", "steps": "ab", "arrows": ["ab"], "errors": [] },
+  { "case": "nested loops and a self loop", "steps": "abcd", "arrows": ["ab", "bc", "cb", "cd", "db", "dd"], "errors": [], "loops": ["cb", "db", "dd"] },
+  { "case": "a branch that joins again", "steps": "abcd", "arrows": ["ab", "ac", "bd", "cd"], "errors": [], "loops": [] },
+  { "case": "duplicate ids", "steps": "aa", "arrows": [], "errors": ["Duplicate id: a"] },
+  { "case": "an arrow to a missing step", "steps": "a", "arrows": ["az"], "errors": ["Arrow az does not join two steps"] },
+  { "case": "a loop back to the first step", "steps": "ab", "arrows": ["ab", "ba"], "errors": [], "loops": ["ba"] },
+  { "case": "a file written and read by dotted lines", "steps": "abs", "arrows": ["ab", "a~s", "b~s", "s~b"], "errors": [], "loops": [] },
+  { "case": "a dotted line between two steps", "steps": "abc", "arrows": ["ab", "bc", "a~c"], "errors": ["The dotted line from \"a\" to \"c\" must join a step and a file (a box with only dotted lines)"] },
+  { "case": "no steps", "steps": "", "arrows": [], "errors": ["Add a step first"] },
+  { "case": "a cycle cut off from the entry", "steps": "abc", "arrows": ["bc", "cb"], "errors": ["Step \"b\" cannot be reached from an entry step", "Step \"c\" cannot be reached from an entry step"] }
+]

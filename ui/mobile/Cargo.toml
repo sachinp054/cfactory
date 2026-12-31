@@ -1,0 +1,9 @@
+[package]
+name = "cfactory-mobile"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cfactory = { path = "../../engine" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tiny_http = "0.12"

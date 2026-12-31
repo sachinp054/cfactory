@@ -1,0 +1,19 @@
+{
+  "makes": "a video clip with sound from a text prompt, a starting picture or speech",
+  "command": "sh \"$COMMANDS\" video",
+  "needs": [
+    "ltx-2-mlx/.venv/bin/ltx-2-mlx",
+    "model/transformer-distilled.safetensors",
+    "model/text_encoder.safetensors",
+    "model/connector.safetensors",
+    "model/spatial_upscaler_x2_v1_0.safetensors",
+    "model/vae_decoder_conv.safetensors",
+    "model/vae_encoder_conv.safetensors",
+    "model/vae_decoder_av.safetensors",
+    "model/audio_vae.safetensors",
+    "model/vocoder.safetensors",
+    "model/duration_head.safetensors"
+  ],
+  "limits": "one clip of 1 to 20 seconds; width and height in multiples of 64",
+  "speed": "about 4 minutes for 5 seconds at 704x1280"
+}

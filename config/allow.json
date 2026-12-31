@@ -1,0 +1,15 @@
+[
+  "git init",
+  "git status",
+  "git status *",
+  "git diff",
+  "git diff *",
+  "git log",
+  "git log *",
+  "git add *",
+  "git commit *",
+  "npm test",
+  "npm test *",
+  "cargo test",
+  "cargo test *"
+]

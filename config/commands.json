@@ -1,0 +1,121 @@
+{
+  "start": { "command": "/home", "project": "Try \"/order WORKFLOW what you want\"", "elsewhere": "Try \"/projects\"" },
+  "commands": [
+    {
+      "name": "/home",
+      "icon": "🏠",
+      "where": "anywhere",
+      "help": "the start screen",
+      "views": ["home"],
+      "banner": true,
+      "keeps": "project",
+      "opens": "/orders"
+    },
+    { "name": "/help", "icon": "💡", "where": "anywhere", "help": "this list", "lists": true, "keeps": "order" },
+    {
+      "name": "/projects",
+      "icon": "📁",
+      "where": "anywhere",
+      "help": "projects, orders delivered and time spent",
+      "views": ["projects"],
+      "opens": "/orders"
+    },
+    { "name": "/workflows", "icon": "🧩", "where": "anywhere", "help": "workflows, orders delivered and updates", "views": ["workflows"] },
+    {
+      "name": "/orders",
+      "icon": "📦",
+      "where": "anywhere",
+      "help": "orders; inside a project, only its own",
+      "views": ["orders"],
+      "keeps": "project",
+      "opens": "/show"
+    },
+    { "name": "/tools", "icon": "🧰", "where": "anywhere", "help": "the factory's tools and whether they are ready", "views": ["tools"] },
+    {
+      "name": "/quality",
+      "icon": "📈",
+      "where": "anywhere",
+      "help": "is CFactory improving, and which model does better",
+      "views": ["quality", "models"]
+    },
+    {
+      "name": "/show",
+      "icon": "🔍",
+      "where": "order",
+      "help": "the steps of this order",
+      "views": ["order"],
+      "keeps": "order",
+      "opens": "/monitor"
+    },
+    {
+      "name": "/monitor",
+      "icon": "📡",
+      "where": "order",
+      "help": "what the agents did, in words",
+      "views": ["monitor"],
+      "keeps": "order",
+      "follow": true
+    },
+    {
+      "name": "/canvas",
+      "icon": "🎨",
+      "where": "anywhere",
+      "help": "draw workflows; orders run in this folder",
+      "run": ["/bin/sh", "{commands}", "canvas", "{cfactory}"]
+    },
+    {
+      "name": "/autopilot",
+      "icon": "🤖",
+      "where": "anywhere",
+      "help": "a Claude session that watches orders, reachable from your phone",
+      "usage": "/autopilot [on|off]",
+      "optional": true,
+      "run": ["/bin/sh", "{commands}", "autopilot", "{1}"]
+    },
+    {
+      "name": "/order",
+      "icon": "🚀",
+      "where": "project",
+      "help": "submit an order",
+      "usage": "/order WORKFLOW what you want",
+      "run": ["{cfactory}", "run", "{1}", "{2}"],
+      "then": "/show"
+    },
+    {
+      "name": "/resume",
+      "icon": "⏩",
+      "where": "order",
+      "help": "carry on with this order",
+      "usage": "/resume [ADVICE]",
+      "optional": true,
+      "run": ["{cfactory}", "resume", "{order}", "{1}"],
+      "states": ["failed", "paused", "interrupted", "queued"]
+    },
+    {
+      "name": "/stop",
+      "icon": "🛑",
+      "where": "order",
+      "help": "stop this order",
+      "run": ["{cfactory}", "stop", "{order}"],
+      "states": ["running", "queued", "failed", "paused", "interrupted", "waiting for you"]
+    },
+    {
+      "name": "/answer",
+      "icon": "💬",
+      "where": "order",
+      "help": "answer what this order asks",
+      "usage": "/answer CHOICE",
+      "run": ["{cfactory}", "answer", "{order}", "{1}"],
+      "states": ["waiting for you"]
+    },
+    {
+      "name": "/delete",
+      "icon": "🧹",
+      "where": "order",
+      "help": "move this order to the trash folder",
+      "confirm": "Delete this order? Its files go to the trash folder.",
+      "run": ["/bin/sh", "{commands}", "delete", "{cfactory}", "{order}"],
+      "states": ["queued", "failed", "paused", "interrupted", "waiting for you", "stopped", "delivered", "unreadable"]
+    }
+  ]
+}

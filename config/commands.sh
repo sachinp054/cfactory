@@ -1,0 +1,207 @@
+#!/bin/sh
+# All of CFactory's shell: sh commands.sh NAME ARGUMENTS
+# The names come from commands.json (screen commands), models.json (AI tools) and tools/*/tool.json.
+factory=$(cd "$(dirname "$0")/.." && pwd)
+name=CFactory # the autopilot session
+
+# ---- Screen commands ----
+
+# "id pid" of each running autopilot session.
+sessions() {
+  claude agents --json 2>/dev/null |
+    jq -r --arg name "$name" '.[] | select(.kind == "background" and .name == $name) | "\(.id) \(.pid)"'
+}
+
+below() {
+  for child in $(pgrep -P "$1"); do
+    echo "$child"
+    # In a subshell, so that the loop keeps its own child.
+    (below "$child")
+  done
+}
+
+# /canvas: CFACTORY. Opens the canvas built beside the cfactory program.
+cmd_canvas() {
+  app="$(dirname "$(realpath "$1")")/canvas"
+  [ "$PWD" != "$HOME" ] || { echo "cfactory: start cfactory in your project's folder first"; exit 2; }
+  [ -x "$app" ] || { echo "cfactory: the canvas is not built yet; see Setup in the README"; exit 2; }
+  echo "Opening the canvas for $(basename "$PWD")"
+  CFACTORY_PROJECT="$PWD" exec "$app"
+}
+
+# /delete: CFACTORY ORDER. Moves the order to the trash, then lets the queue go on.
+cmd_delete() {
+  mkdir -p .cfactory/trash && mv ".cfactory/orders/$2" .cfactory/trash/ && "$1" work
+}
+
+# /autopilot [on|off]: one background Claude session that watches orders and can be reached from your phone.
+cmd_autopilot() {
+  command -v claude >/dev/null && command -v jq >/dev/null || { echo "cfactory: autopilot needs claude and jq"; exit 2; }
+  running=$(sessions)
+
+  case "${1:-}" in
+    "")
+      if [ -n "$running" ]; then echo "Autopilot is on"; else echo "Autopilot is off"; fi
+      ;;
+    on)
+      [ -z "$running" ] || { echo "Autopilot is already on"; exit 0; }
+      echo "Turning autopilot on. In the Claude app open Code, then $name. Check with /autopilot"
+      # Started above the factory's folder, so the projects beside it are within reach.
+      cd "$factory/.." || exit 2
+      said=$(CFACTORY_BY=autopilot claude --bg "/cfactory run as autopilot" \
+        --remote-control "$name" --name "$name" --model sonnet --permission-mode auto \
+        --disallowedTools "Bash(git push *)" --settings '{"env":{"CFACTORY_BY":"autopilot"}}' 2>&1)
+      running=$(sessions)
+      [ -n "$running" ] || { echo "cfactory: autopilot did not start: $said"; exit 2; }
+      # The Mac stays awake for as long as the session runs.
+      nohup caffeinate -i -w "${running##* }" >/dev/null 2>&1 &
+      ;;
+    off)
+      [ -n "$running" ] || { echo "Autopilot is already off"; exit 0; }
+      # A session's watch would outlive it and take the news meant for the next one.
+      left=$(echo "$running" | while read -r _ pid; do below "$pid"; done)
+      echo "$running" | while read -r id _; do claude stop "$id" >/dev/null 2>&1; done
+      [ -z "$(sessions)" ] || { echo "cfactory: autopilot did not stop; see: claude agents"; exit 2; }
+      for pid in $left; do
+        case "$(ps -o command= -p "$pid")" in "cfactory watch"*) kill "$pid" ;; esac
+      done
+      echo "Autopilot is off. Running and queued orders carry on"
+      ;;
+    *)
+      echo "cfactory: use /autopilot on or /autopilot off"
+      exit 2
+      ;;
+  esac
+}
+
+# ---- AI tools: the prompt comes on stdin ----
+
+# Codex, with only its reply passed on: what it logs on the way repeats the prompt, whose example
+# reply must never be read as the real one. What it did goes beside the step's log, for you to read.
+ai_codex() {
+  [ -d .git ] && set -- --add-dir .git "$@" # so that a step can commit
+  log=$(mktemp) && said=$(mktemp) || exit 1
+  trap 'rm -f "$log" "$said"' EXIT
+  did=${CFACTORY_LOG:+$CFACTORY_LOG.did}
+  codex exec --json -o "$said" --sandbox workspace-write --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
+  code=$?
+  if [ "$code" -eq 0 ]; then
+    cat "$said"
+  else
+    # Only its errors, so that nothing it merely read can look like running out of credit.
+    grep -E '"type":"(error|turn.failed)"' "${did:-$log}"
+    tail -c 2000 "$log"
+  fi
+  exit "$code"
+}
+
+# Antigravity takes its prompt as part of a flag, not on stdin. It can edit and search, but refuses
+# shell commands when nobody can approve them; that is reported as a failure, so the next tool takes over.
+ai_agy() {
+  prompt=$(cat)
+  out=$(agy "$@" --mode=accept-edits --print-timeout=0 -p="$prompt" 2>&1)
+  code=$?
+  printf '%s\n' "$out"
+  case $out in *"agy: no output produced"*) exit 3 ;; esac
+  exit "$code"
+}
+
+# Claude Code on a model in LM Studio: loaded for the step, and unloaded after it.
+ai_local() {
+  model=${CFACTORY_LOCAL_MODEL:-qwen/qwen4-35b-a3b}
+  # A video or picture being made needs the memory this model would take.
+  pgrep -f 'ltx-2-mlx generate|mflux-generate' >/dev/null && { echo "the memory is taken by a render"; exit 3; }
+  lms server start --port 1234 >/dev/null 2>&1
+  loaded=
+  # A model you had loaded yourself is used and left as it was.
+  if ! lms ps 2>/dev/null | grep -qF "$model"; then
+    # The time to live unloads it even if this step is killed before it can.
+    lms load "$model" --context-length 65536 --ttl 600 -y >/dev/null 2>&1 || { echo "LM Studio could not load $model"; exit 3; }
+    loaded=yes
+  fi
+  said=$(mktemp) || exit 1
+  trap 'rm -f "$said"; [ -n "$loaded" ] && lms unload "$model" >/dev/null 2>&1' EXIT
+  trap 'exit 130' INT TERM HUP
+  # Passed on line by line, so that a step cut short still shows how far it got; $said holds the exit code.
+  # Claude Code puts a price on any model; this one is free, and /quality should say so.
+  {
+    ANTHROPIC_BASE_URL=http://localhost:1234 ANTHROPIC_AUTH_TOKEN=lmstudio CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
+      ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
+      claude -p --permission-mode acceptEdits --output-format stream-json --verbose --model "$model" "$@" 2>&1
+    echo $? >"$said"
+  } | sed -l 's/"total_cost_usd":[0-9.eE+-]*/"total_cost_usd":0/'
+  exit "$(cat "$said")"
+}
+
+# The same without thinking it over first, for small tasks: most of their time went on that.
+ai_local_quick() {
+  export MAX_THINKING_TOKENS=0
+  ai_local "$@"
+}
+
+# ---- Factory tools: what to make comes in variables ----
+
+# tools/image: PROMPT, OUT, and if you like WIDTH, HEIGHT, SEED. $TOOL is its folder.
+# REF, a list of pictures without spaces in their paths, draws the same people as in them.
+tool_image() {
+  # Drawn elsewhere and moved into place: the program never overwrites, it saves beside under another name.
+  t=$(mktemp -d) || return 1
+  if [ -n "${REF:-}" ]; then
+    # shellcheck disable=SC2086 # one word per picture
+    HF_HUB_OFFLINE=1 caffeinate -i "$HOME/.local/bin/mflux-generate-flux2-edit" --model "$TOOL/model-klein" --base-model flux2-klein-4b \
+      --image-paths $REF --prompt="$PROMPT" --width "${WIDTH:-1024}" --height "${HEIGHT:-1024}" --steps 4 --seed "${SEED:-1}" \
+      --output "$t/picture.${OUT##*.}"
+  else
+    HF_HUB_OFFLINE=1 caffeinate -i "$HOME/.local/bin/mflux-generate-z-image-turbo" --model "$TOOL/model" --base-model z-image-turbo \
+      --prompt="$PROMPT" --width "${WIDTH:-1024}" --height "${HEIGHT:-1024}" --steps 9 --seed "${SEED:-1}" --output "$t/picture.${OUT##*.}"
+  fi && mv "$t/picture.${OUT##*.}" "$OUT"
+  code=$?
+  rm -rf "$t"
+  return "$code"
+}
+
+# tools/video: PROMPT, OUT, and if you like WIDTH, HEIGHT, FRAMES, SEED.
+# IMAGE is the picture to start from; AUDIO is speech the picture is made to fit.
+tool_video() {
+  mode=generate
+  [ -z "${AUDIO:-}" ] || mode=a2v
+  HF_HUB_OFFLINE=1 caffeinate -i "$TOOL/ltx-2-mlx/.venv/bin/ltx-2-mlx" "$mode" --distilled --model "$TOOL/model" --prompt="$PROMPT" \
+    -W "${WIDTH:-704}" -H "${HEIGHT:-1280}" -f "${FRAMES:-121}" --frame-rate 24 --seed "${SEED:-1}" \
+    ${IMAGE:+--image "$IMAGE"} ${AUDIO:+--audio "$AUDIO"} -o "$OUT"
+}
+
+# tools/voice: TEXT (a file) and OUT. The recording is cleaned going in, and the speech levelled coming out.
+# VOICE_MODEL names another model folder, to compare two by ear.
+tool_voice() {
+  t=$(mktemp -d) || return 1
+  trim="silenceremove=start_periods=1:start_threshold=-45dB,areverse"
+  ffmpeg -v error -y -i "$TOOL/sample.m4a" \
+    -af "adeclip,highpass=f=70,afftdn=nf=-60:nr=8,$trim,$trim,loudnorm=I=-20:TP=-3" -ar 24000 -ac 1 "$t/ref.wav" &&
+    HF_HUB_OFFLINE=1 "$TOOL/.venv/bin/mlx_audio.tts.generate" --model "$TOOL/${VOICE_MODEL:-model-bf16}" --ref_audio "$t/ref.wav" \
+      --ref_text "$(cat "$TOOL/sample.txt")" --lang_code English --text "$(cat "$TEXT")" \
+      --join_audio --audio_format wav --output_path "$t" --file_prefix out &&
+    ffmpeg -v error -y -i "$t"/out*.wav \
+      -af "highpass=f=60,equalizer=f=170:t=q:w=1:g=1.5,equalizer=f=6500:t=q:w=2:g=-1.5,loudnorm=I=-16:TP=-1.5" -ar 48000 "$OUT"
+  code=$?
+  rm -rf "$t"
+  return "$code"
+}
+
+# tools/transcribe: AUDIO, and OUT for the words heard in it.
+tool_transcribe() {
+  t=$(mktemp -d) || return 1
+  HF_HUB_OFFLINE=1 "$factory/tools/voice/.venv/bin/mlx_audio.stt.generate" --model "$TOOL/model" --audio "$AUDIO" \
+    --output-path "$t/heard" --format txt --language en >/dev/null && cat "$t"/heard* >"$OUT"
+  code=$?
+  rm -rf "$t"
+  return "$code"
+}
+
+what=$1
+shift
+case "$what" in
+  canvas | delete | autopilot) "cmd_$what" "$@" ;;
+  codex | agy | local | local_quick) "ai_$what" "$@" ;;
+  image | video | voice | transcribe) "tool_$what" ;;
+  *) echo "cfactory: commands.sh has no $what"; exit 2 ;;
+esac
