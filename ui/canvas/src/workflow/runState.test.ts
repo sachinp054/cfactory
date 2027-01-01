@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import sample from "../../../../testdata/review-loop.json";
+import sample from "../../../../examples/review-loop/review-loop.json";
 import type { Workflow } from "./model";
 import { runState } from "./runState";
 

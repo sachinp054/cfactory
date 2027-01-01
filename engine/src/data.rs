@@ -1,7 +1,7 @@
 //! Loads every project's files into a database, so that each list the screen shows is a query in config/views.sql.
 
 use std::time::UNIX_EPOCH;
-use std::{collections::BTreeSet, fs, path::Path, path::PathBuf};
+use std::{cell::RefCell, collections::BTreeSet, collections::HashMap, fs, path::Path, path::PathBuf, rc::Rc};
 
 use rusqlite::{Connection, params, types::ValueRef};
 use serde_json::{Value, json};
@@ -44,9 +44,55 @@ pub(crate) fn sql(settings: &Settings, name: &str) -> Result<String, Halt> {
     found.ok_or_else(|| Halt::Broken(format!("config/views.sql has no view called {name}")))
 }
 
-pub fn load(settings: &Settings) -> Result<Connection, Halt> {
-    let db = Connection::open_in_memory()?;
-    db.execute_batch(&sql(settings, "base")?)?;
+/// How many files an order's folder held when it was read, their bytes, and the newest change.
+type Stamp = (usize, u64, u128);
+
+fn stamp(folder: &Path) -> Stamp {
+    inside(folder).filter_map(|(_, at)| fs::metadata(at).ok()).fold((0, 0, 0), |(files, bytes, newest), file| {
+        let changed = file.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
+        (files + 1, bytes + file.len(), newest.max(changed))
+    })
+}
+
+/// The database as last filled, and what each order in it was read from: where it lay and how it looked.
+struct Cache {
+    made_for: (PathBuf, PathBuf, String),
+    db: Rc<Connection>,
+    read: HashMap<(String, String), (bool, Stamp)>,
+}
+
+thread_local!(static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) });
+
+/// Every project's files as a database. Only orders whose files changed are read again.
+pub fn load(settings: &Settings) -> Result<Rc<Connection>, Halt> {
+    let made_for = (settings.data.clone(), settings.workflows.clone(), sql(settings, "base")?);
+    CACHE.with_borrow_mut(|kept| {
+        let mut cache = match kept.take().filter(|c| c.made_for == made_for) {
+            Some(cache) => cache,
+            None => {
+                let db = Connection::open_in_memory()?;
+                db.execute_batch(&made_for.2)?;
+                Cache { made_for, db: Rc::new(db), read: HashMap::new() }
+            }
+        };
+        // Put back only when whole, so that a failure starts afresh.
+        cache.db.execute_batch("BEGIN")?;
+        fill(&mut cache, settings)?;
+        cache.db.execute_batch("COMMIT")?;
+        Ok(kept.insert(cache).db.clone())
+    })
+}
+
+fn forget(db: &Connection, (project, id): &(String, String)) -> Result<(), Halt> {
+    for table in ["orders", "steps", "events", "logs", "calls"] {
+        db.prepare_cached(&format!("DELETE FROM {table} WHERE project = ?1 AND id = ?2"))?.execute(params![project, id])?;
+    }
+    Ok(())
+}
+
+fn fill(cache: &mut Cache, settings: &Settings) -> Result<(), Halt> {
+    let db = &cache.db;
+    db.execute_batch("DELETE FROM workflows; DELETE FROM updates; DELETE FROM tools; DELETE FROM projects")?;
     for (workflow, folder) in inside(&settings.workflows) {
         if folder.join(format!("{workflow}.json")).is_file() {
             db.execute("INSERT INTO workflows VALUES (?1)", params![workflow])?;
@@ -58,26 +104,45 @@ pub fn load(settings: &Settings) -> Result<Connection, Halt> {
     for tool in agents::factory_tools(settings)? {
         db.execute("INSERT INTO tools VALUES (?1, ?2, ?3, ?4, ?5)", params![tool.name, tool.state(), tool.makes, tool.limits, tool.speed])?;
     }
+    let mut before = std::mem::take(&mut cache.read);
     for path in projects(settings) {
         let project = path.display().to_string();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         db.execute("INSERT INTO projects VALUES (?1, ?2)", params![project, name])?;
         for (place, deleted) in [("orders", false), ("trash", true)] {
             for (id, folder) in inside(&path.join(".cfactory").join(place)).filter(|(_, folder)| folder.is_dir()) {
-                load_order(&db, settings, &path, &id, &folder, deleted)?;
+                let key = (project.clone(), id.clone());
+                let now = (deleted, stamp(&folder));
+                if before.remove(&key) == Some(now) {
+                    // A driver that died leaves its files as they were.
+                    let mut running = db.prepare_cached("SELECT 1 FROM orders WHERE project = ?1 AND id = ?2 AND state = 'running'")?;
+                    if running.exists(params![project, id])? {
+                        db.execute(
+                            "UPDATE orders SET state = ?3 WHERE project = ?1 AND id = ?2",
+                            params![project, id, state_of(settings, &path, &id)],
+                        )?;
+                    }
+                } else {
+                    forget(db, &key)?;
+                    load_order(db, settings, &path, &id, &folder, deleted)?;
+                }
+                cache.read.insert(key, now);
             }
         }
     }
-    Ok(db)
+    for gone in before.keys() {
+        forget(db, gone)?;
+    }
+    Ok(())
+}
+
+fn state_of(settings: &Settings, path: &Path, id: &str) -> String {
+    Order::open(settings, path, id).and_then(|o| o.state()).unwrap_or_else(|_| "unreadable".into())
 }
 
 fn load_order(db: &Connection, settings: &Settings, path: &Path, id: &str, folder: &Path, deleted: bool) -> Result<(), Halt> {
     let project = path.display().to_string();
-    let state = if deleted {
-        "deleted".into()
-    } else {
-        Order::open(settings, path, id).and_then(|o| o.state()).unwrap_or_else(|_| "unreadable".into())
-    };
+    let state = if deleted { "deleted".into() } else { state_of(settings, path, id) };
     db.execute("INSERT INTO orders VALUES (?1, ?2, ?3)", params![project, id, state])?;
     for (seq, line) in lines(&folder.join("events.jsonl")).iter().enumerate() {
         if serde_json::from_str::<Value>(line).is_ok() {
@@ -193,6 +258,7 @@ pub fn view_within(
 mod tests {
     use super::*;
     use crate::testing::Scratch;
+    use std::io::Write;
 
     /// An order written by hand. Each event is (seconds after the order began, event).
     fn order(folder: &Scratch, place: &str, id: &str, events: &[(i64, Value)]) -> PathBuf {
@@ -288,6 +354,25 @@ mod tests {
         let count = |table: &str| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
         // The listed project once, and not the one that is gone; three orders and a deleted one.
         assert_eq!([count("projects"), count("orders"), count("updates"), count("logs")], [1, 4, 1, 6]);
+    }
+
+    #[test]
+    fn a_later_load_reads_what_changed_and_forgets_what_is_gone() {
+        let folder = sample();
+        let mut settings = folder.settings();
+        settings.data = folder.0.join("data");
+        let count = |table: &str| {
+            let db = load(&settings).unwrap();
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let (orders, events) = (count("orders"), count("events"));
+        let changed = fs::read_dir(folder.0.join(".cfactory/orders")).unwrap().next().unwrap().unwrap().path();
+        let mut log = fs::OpenOptions::new().append(true).open(changed.join("events.jsonl")).unwrap();
+        writeln!(log, "{}", json!({"event": "order.completed"})).unwrap();
+        assert_eq!((count("orders"), count("events")), (orders, events + 1));
+        fs::remove_dir_all(changed).unwrap();
+        assert_eq!(count("orders"), orders - 1);
+        assert!(count("events") < events);
     }
 
     #[test]

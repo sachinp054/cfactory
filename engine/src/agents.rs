@@ -43,6 +43,12 @@ pub struct Tool {
     /// The option that allows a shell command without asking, if the tool has one.
     #[serde(default)]
     pub allow_flag: String,
+    /// The program behind the command, when the command is CFactory's own shell.
+    #[serde(default)]
+    pub needs: Option<String>,
+    /// A model on this Mac: when it fails, that says nothing about the tools that ran out of credit.
+    #[serde(default)]
+    pub on_this_mac: bool,
 }
 
 fn quarter_hour() -> f64 {
@@ -170,6 +176,9 @@ fn read_reply(tool: &Tool, code: i32, printed: String) -> (bool, String, String)
     (ok, reply.clone(), said + &reply)
 }
 
+/// Added for a tool that takes over from another.
+const LEFT_BEHIND: &str = "Another tool began this and did not finish: the folder may hold its partial changes. Check them first.";
+
 /// The reply of the first installed AI tool that manages it: one that fails for any reason is passed over.
 pub fn ask(
     config: &Config,
@@ -185,12 +194,12 @@ pub fn ask(
         Some(names) => names.iter().filter_map(|name| config.tools.iter().find(|t| &t.name == name)).collect(),
         None => config.tools.iter().collect(),
     };
-    tools.retain(|t| installed(&t.command[0]));
+    tools.retain(|t| installed(&t.command[0]) && t.needs.as_deref().is_none_or(installed));
     if tools.is_empty() {
         return Err(Halt::Failed("no AI tool is installed".into()));
     }
     // Why the last tool that broke did; running out of credit is not breaking.
-    let mut broke = None;
+    let (mut broke, mut out_of_credit, mut cloud_broke) = (None, false, false);
     for (at, tool) in tools.iter().enumerate() {
         // The next tool writes over this log, so one that is passed over has its own copy kept.
         let kept = (at + 1 < tools.len()).then(|| PathBuf::from(format!("{}.{}", log.display(), tool.name)));
@@ -204,7 +213,8 @@ pub fn ask(
             command.push(tool.allow_flag.clone()); // last, as it takes every argument after it
             command.extend(allowed.iter().map(|line| format!("Bash({line})")));
         }
-        let why = match execute(Run::Args(&command), project, log, stop, config.timeout_seconds, prompt) {
+        let given = if at == 0 { prompt.to_string() } else { format!("{prompt}\n{LEFT_BEHIND}\n") };
+        let why = match execute(Run::Args(&command), project, log, stop, config.timeout_seconds, &given) {
             Ok((code, printed)) => {
                 let model = model_in(&printed).or_else(|| tool.models.get(level).cloned()).unwrap_or_default();
                 let (ok, reply, said) = read_reply(tool, code, printed);
@@ -223,11 +233,21 @@ pub fn ask(
             Err(Halt::Failed(why)) => Some(format!("{}: {why}", tool.name)), // it hung
             Err(other) => return Err(other),
         };
-        broke = why.or(broke);
+        match why {
+            Some(why) => {
+                cloud_broke |= !tool.on_this_mac;
+                broke = Some(why);
+            }
+            None => out_of_credit = true,
+        }
         if let Some(kept) = kept {
             fs::copy(log, kept)?;
         }
         note(&tool.name)?;
+    }
+    // Worth waiting for: a tool only wants credit, and nothing but the model here went wrong.
+    if out_of_credit && !cloud_broke {
+        return Err(Halt::OutOfCredit);
     }
     Err(broke.map_or(Halt::OutOfCredit, Halt::Failed))
 }
@@ -399,6 +419,22 @@ mod tests {
                 .unwrap();
         let asked = |level: &str| ask(&config, level, &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
         assert_eq!((asked("fast").trim(), asked("standard").trim()), ("from-second", "from-first"));
+    }
+
+    #[test]
+    fn a_tool_out_of_credit_is_waited_for_even_when_the_model_here_fails() {
+        let folder = Scratch::new();
+        let asked = |cloud: &str| {
+            let mut absent = folder.tool("absent", "echo never");
+            absent["needs"] = "no-such-program".into();
+            let mut local = folder.tool("local", "exit 1");
+            local["onThisMac"] = true.into();
+            let tools = [absent, folder.tool("cloud", cloud), local];
+            let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
+            ask(&config, "strong", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(()))
+        };
+        assert!(matches!(asked("echo usage limit; exit 1"), Err(Halt::OutOfCredit)));
+        assert!(matches!(asked("exit 1"), Err(Halt::Failed(_))), "a tool that broke is still a failure");
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub(crate) mod testing {
         }
 
         pub fn review_loop(&self) -> Order {
-            let sample = fs::read_to_string(repo().join("testdata/review-loop.json")).unwrap();
+            let sample = fs::read_to_string(repo().join("examples/review-loop/review-loop.json")).unwrap();
             let flow: Value = serde_json::from_str(&sample).unwrap();
             self.order(flow["nodes"].as_array().unwrap(), flow["edges"].as_array().unwrap()).unwrap()
         }

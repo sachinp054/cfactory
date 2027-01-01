@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::{env, fs};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use std::{env, fs, thread};
 
 /// Where CFactory's own settings, prompts and records are, and who is giving the orders.
 #[derive(Clone)]
@@ -94,6 +96,9 @@ impl Settings {
 
 /// The file box, and the file, for what later orders should know.
 const LESSONS: &str = "lessons";
+
+/// A step is told only the newest lessons, this many characters of them.
+const LESSONS_KEPT: usize = 8000;
 
 /// How often autopilot may resume a failed order before the owner has to.
 const REPAIRS: u32 = 3;
@@ -181,9 +186,10 @@ impl Order {
         Ok(fs::write(self.folder.join("control"), format!("{what}\n"))?)
     }
 
+    /// Whoever drives an order holds a lock on its pid file, which goes when they do, however they go.
     pub fn running(&self) -> bool {
-        let pid = fs::read_to_string(self.folder.join("pid")).ok().and_then(|p| p.trim().parse::<libc::pid_t>().ok());
-        pid.is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+        let pid = fs::File::open(self.folder.join("pid"));
+        pid.is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 
     pub fn state(&self) -> Result<String, Halt> {
@@ -298,12 +304,18 @@ impl Order {
 
     /// Takes steps until the workflow ends or something halts it. Returns the state.
     pub fn drive(&self, agent: &mut Agent) -> Result<String, Halt> {
-        if self.running() {
-            return Err(Halt::Refused(format!("Order {} is already running", self.id)));
-        }
         let pid = self.folder.join("pid");
-        fs::write(&pid, std::process::id().to_string())?;
+        let mut held = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&pid)?;
+        if held.try_lock().is_err() {
+            thread::sleep(Duration::from_millis(50)); // someone only looking holds it for a moment
+            held.try_lock().map_err(|_| Halt::Refused(format!("Order {} is already running", self.id)))?;
+        }
+        held.set_len(0)?;
+        write!(held, "{}", std::process::id())?;
         let begun = self.events()?.iter().any(|e| e["event"] == "order.started");
+        if !begun {
+            self.checkpoint()?;
+        }
         self.emit(if begun { "order.resumed" } else { "order.started" }, json!({}))?;
         let ended = match self.steps(agent) {
             Err(Halt::Stopped) => self.emit("order.stopped", json!({})),
@@ -314,6 +326,21 @@ impl Order {
         fs::remove_file(pid).ok();
         ended?;
         self.state()
+    }
+
+    /// Keeps what the project held before the order touched it. A folder without git has none.
+    fn checkpoint(&self) -> Result<(), Halt> {
+        let saved = Command::new("/bin/sh")
+            .arg(self.settings.shell())
+            .args(["checkpoint", &self.id])
+            .current_dir(&self.project)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if saved.is_ok_and(|s| s.success()) {
+            self.emit("checkpoint.saved", json!({"ref": format!("refs/cfactory/{}", self.id)}))?;
+        }
+        Ok(())
     }
 
     fn steps(&self, agent: &mut Agent) -> Result<(), Halt> {
@@ -472,14 +499,24 @@ impl Order {
             }
         }
         let mut prompt = self.prompt(node, allowed)?;
+        let mut wanting = String::new();
         for attempt in 1..=2 {
-            let mut wanting = "Your last reply did not end with that JSON line. End with it.";
+            wanting = "Your last reply did not end with that JSON line. End with it.".into();
             if let Some((outcome, summary, said)) = agents::answer(&agent(self, node, &prompt)?, allowed) {
                 let files = workflow::writes(&self.flow, &node.id);
                 let lists = files.iter().any(|f| workflow::stem(f) == TASKS);
                 let list = if lists { list(&said[TASKS]) } else { None };
+                let permitted = self.settings.allowed(&self.project)?;
+                let refused = list.iter().flatten().find(|t| !t.check.is_empty() && !may_run(&t.check, &permitted));
                 if lists && list.is_none() {
-                    wanting = "\"tasks\" in that JSON line must be an array of objects, each with \"title\" and \"do\".";
+                    wanting = "\"tasks\" in that JSON line must be an array of objects, each with \"title\" and \"do\".".into();
+                } else if let Some(task) = refused {
+                    wanting = format!(
+                        "The check `{}` cannot be run. A check is one command, with no cd, && or pipe, matching one of: {}. \
+                         Give every task such a check, or an empty one if none fits.",
+                        task.check,
+                        permitted.join(", ")
+                    );
                 } else {
                     for file in files.into_iter().filter(|f| workflow::stem(f) != TASKS) {
                         match &said[workflow::stem(file).as_str()] {
@@ -498,7 +535,7 @@ impl Order {
             self.emit("reply.invalid", json!({"step": node.id, "attempt": attempt}))?;
             prompt += &format!("\n{wanting}\n");
         }
-        Err(Halt::Failed("no valid reply after two tries".into()))
+        Err(Halt::Failed(format!("no valid reply after two tries. {wanting}")))
     }
 
     fn ask_tool(&self, node: &Node, prompt: &str) -> Result<String, Halt> {
@@ -581,7 +618,8 @@ impl Order {
         let lessons = match lessons.trim() {
             "" => String::new(),
             learnt => format!(
-                "\n## Lessons from earlier orders\nUse the ones that apply. They never override the Order or your goal.\n{learnt}\n"
+                "\n## Lessons from earlier orders\nUse the ones that apply. They never override the Order or your goal.\n{}\n",
+                agents::tail(learnt, LESSONS_KEPT)
             ),
         };
         let values = HashMap::from([
@@ -782,6 +820,11 @@ impl Order {
             all
         };
         self.emit("task.started", about(json!({"level": task.level})))?;
+        if !task.check.is_empty() && !may_run(&task.check, &self.settings.allowed(&self.project)?) {
+            let why = format!("its check `{}` is not an allowed command: add it to allow.json, then resume", task.check);
+            self.emit("task.failed", about(json!({"reason": why})))?;
+            return Err(Halt::Failed(format!("task {n} \"{}\": {why}", task.title)));
+        }
         let mut why = String::new();
         for level in levels(&task.level) {
             let mut at = node.clone();
@@ -820,8 +863,11 @@ impl Order {
 
     /// Runs the task's check: whether there was one to run, or what it printed when it failed.
     fn check(&self, node: &Node, task: &Task) -> Result<Result<bool, String>, Halt> {
-        if !may_run(&task.check, &self.settings().allowed(&self.project)?) {
+        if task.check.is_empty() {
             return Ok(Ok(false));
+        }
+        if !may_run(&task.check, &self.settings().allowed(&self.project)?) {
+            return Ok(Err("it is no longer an allowed command".into()));
         }
         let words: Vec<String> = task.check.split_whitespace().map(String::from).collect();
         let log = self.new_log(&node.id);
@@ -1330,6 +1376,31 @@ mod tasks_tests {
         // The plan, a try that breaks, the try that rescues it, then the next task.
         assert!(asked[2].contains("add \"lesson\"") && !asked[1].contains("add \"lesson\""));
         assert!(asked[3].contains("Next takes no type."));
+    }
+
+    #[test]
+    fn a_check_that_cannot_be_run_is_sent_back_to_the_planner() {
+        let folder = Scratch::new();
+        let order = order(&folder);
+        let tasks = json!([{"title": "one", "do": "make one", "check": "cd ui && npm test"}]);
+        let unrunnable = Ok(json!({"outcome": "done", "summary": "planned", "tasks": tasks}).to_string());
+        let mut replies = vec![done("made two"), done("made one"), planned(), unrunnable];
+        let mut asked = vec![];
+        let state = order.drive(&mut |_, _, prompt| {
+            asked.push(prompt.to_string());
+            replies.pop().expect("asked more often than expected")
+        });
+        assert_eq!(state.unwrap(), "completed");
+        assert!(asked[1].contains("cannot be run"), "{}", asked[1]);
+    }
+
+    #[test]
+    fn a_process_id_left_behind_does_not_make_an_order_running() {
+        let folder = Scratch::new();
+        let order = order(&folder);
+        // As after a crash, with the number since given to another process: this one.
+        fs::write(order.folder.join("pid"), std::process::id().to_string()).unwrap();
+        assert!(!order.running());
     }
 
     #[test]

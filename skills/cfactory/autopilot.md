@@ -32,6 +32,7 @@ what is the owner's to decide. CFactory's records are in `$CFACTORY_DATA`, or `~
 ## The owner
 
 - Do what they ask. Add `--by you` or `--yes` only for an action they have just asked for or agreed to.
+  Claude Code then asks them to allow the command; if they do not, leave it.
 - On your own, never undo their pause or stop, never answer an approval, never delete, never push.
 
 ## Lessons

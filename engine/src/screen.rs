@@ -922,7 +922,7 @@ fn slash(settings: &Settings, line: &str, mut place: Place, yes: bool, out: &mut
 fn watch(settings: &Settings, project: Option<&str>, order: Option<&str>, out: &mut dyn Write) -> Result<i32, Halt> {
     let reported = settings.data.join("reported");
     loop {
-        let news = data::view(settings, &data::load(settings)?, "news", project, order)?;
+        let news = data::view(settings, &*data::load(settings)?, "news", project, order)?;
         let told = fs::read_to_string(&reported).unwrap_or_default();
         // Asked about one order that has ended, say so again: nothing more will happen to it.
         let ended = |row: &[String]| order.is_some() && row.iter().any(|c| c == "delivered" || c == "stopped");
