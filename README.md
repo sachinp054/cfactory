@@ -13,7 +13,8 @@ fails, the next takes over, down to a model on your own Mac.
 
 ## Start
 
-You need macOS, Rust, Node and Claude Code (and `jq` for the autopilot).
+macOS only. You need Rust (1.89 or later, 1.97 for the canvas), Node, Git and Claude Code (and `jq` for the
+autopilot).
 
 ```sh
 cargo build --release -p cfactory
@@ -22,7 +23,13 @@ ln -s "$PWD/skills/cfactory" ~/.claude/skills/cfactory
 (cd ui/canvas && npm install && npm run tauri build -- --no-bundle)
 ```
 
-Then, in your project's folder, run `cfactory`.
+Then, in your project's folder, run `cfactory`. To start from a ready-made workflow (plan, build, review, ship):
+
+```sh
+mkdir -p workflows && cp -R examples/review-loop workflows/
+```
+
+and order it with `/order review-loop what you want`.
 
 ## Use
 
@@ -60,9 +67,19 @@ From a script or another folder: `cfactory --project app "/order NAME what you w
 | `prompts/`             | what agents are told                |
 | `workflows/`           | your workflows, never committed     |
 
+## Safety
+
 > [!WARNING]
-> Agents run code on your Mac. `config/allow.json` lists the commands Claude may run (add more per
-> project in `~/.cfactory/allow.json`); Codex runs any command inside its own sandbox.
+> Agents run code on your Mac, as you. The list of allowed commands (`config/allow.json`, and per project
+> `~/.cfactory/allow.json`) prevents accidents; it is **not a security boundary**. An agent that can edit files and
+> run `npm test` or `cargo test` can run anything it writes. Only give CFactory projects and orders you trust.
+
+- Codex runs any command inside its own sandbox and cannot write in `.git`; its commits are made for it,
+  with git hooks off.
+- The autopilot's Claude Code asks you before it acts in your name. That stops mistakes, not a determined agent.
+- Before an order touches a git project, its files (ignored ones apart) are saved as `refs/cfactory/ORDER`.
+  See what changed with `git diff refs/cfactory/ORDER`, and bring a file back with
+  `git restore --source=refs/cfactory/ORDER -- FILE`.
 
 ## Phone
 

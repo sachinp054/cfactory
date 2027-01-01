@@ -34,6 +34,27 @@ cmd_delete() {
   mkdir -p .cfactory/trash && mv ".cfactory/orders/$2" .cfactory/trash/ && "$1" work
 }
 
+# checkpoint ORDER: the project as it was before the order, kept as refs/cfactory/ORDER. It leaves
+# your index, branch and files alone. The engine calls it as an order starts.
+cmd_checkpoint() {
+  git rev-parse --git-dir >/dev/null 2>&1 || return 1
+  index=$(mktemp -u) || return 1
+  (
+    export GIT_INDEX_FILE="$index"
+    git read-tree HEAD 2>/dev/null # not there in a repository with no commit yet
+    git add -A -- . && git rm -r -q --cached --ignore-unmatch -- .cfactory &&
+      commit=$(git -c user.name=CFactory -c user.email=cfactory@localhost commit-tree "$(git write-tree)" -m "Before order $1") &&
+      git update-ref "refs/cfactory/$1" "$commit"
+  )
+  code=$?
+  rm -f "$index"
+  return "$code"
+}
+
+# Claude Code itself asks you before autopilot acts in your name or widens what agents may run.
+autopilot_settings='{"env":{"CFACTORY_BY":"autopilot"},"permissions":{"ask":[
+  "Bash(*--by*)","Bash(*--yes*)","Bash(*CFACTORY_BY*)","Bash(*allow.json*)","Edit(//**/allow.json)"]}}'
+
 # /autopilot [on|off]: one background Claude session that watches orders and can be reached from your phone.
 cmd_autopilot() {
   command -v claude >/dev/null && command -v jq >/dev/null || { echo "cfactory: autopilot needs claude and jq"; exit 2; }
@@ -50,7 +71,7 @@ cmd_autopilot() {
       cd "$factory/.." || exit 2
       said=$(CFACTORY_BY=autopilot claude --bg "/cfactory run as autopilot" \
         --remote-control "$name" --name "$name" --model sonnet --permission-mode auto \
-        --disallowedTools "Bash(git push *)" --settings '{"env":{"CFACTORY_BY":"autopilot"}}' 2>&1)
+        --disallowedTools "Bash(git push *)" --settings "$autopilot_settings" 2>&1)
       running=$(sessions)
       [ -n "$running" ] || { echo "cfactory: autopilot did not start: $said"; exit 2; }
       # The Mac stays awake for as long as the session runs.
@@ -76,15 +97,35 @@ cmd_autopilot() {
 
 # ---- AI tools: the prompt comes on stdin ----
 
+# commit_asked FILE: the message on its first line, then the files.
+commit_asked() {
+  message=$(head -n 1 "$1")
+  files=$(tail -n +2 "$1" | grep .)
+  rm -f "$1"
+  [ -n "$message" ] && [ -n "$files" ] &&
+    echo "$files" | git -c core.hooksPath=/dev/null add -A --pathspec-from-file=- &&
+    echo "$files" | git -c core.hooksPath=/dev/null commit -q -m "$message" --pathspec-from-file=-
+}
+
 # Codex, with only its reply passed on: what it logs on the way repeats the prompt, whose example
 # reply must never be read as the real one. What it did goes beside the step's log, for you to read.
+# It may not write in .git, where a hook it planted would run outside its sandbox. A step asks for
+# its commit in a file instead, and the commit is made here, with hooks off.
 ai_codex() {
-  [ -d .git ] && set -- --add-dir .git "$@" # so that a step can commit
+  ask=.cfactory/commit
+  rm -f "$ask"
   log=$(mktemp) && said=$(mktemp) || exit 1
   trap 'rm -f "$log" "$said"' EXIT
   did=${CFACTORY_LOG:+$CFACTORY_LOG.did}
-  codex exec --json -o "$said" --sandbox workspace-write --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
+  {
+    cat
+    printf '\nYou cannot write in .git. To commit, write the file %s: the message on the first line, then one changed file a line. It is committed when you finish.\n' "$ask"
+  } | codex exec --json -o "$said" --sandbox workspace-write --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
   code=$?
+  if [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
+    echo "the commit asked for could not be made" >"$log"
+    code=3
+  fi
   if [ "$code" -eq 0 ]; then
     cat "$said"
   else
@@ -200,7 +241,7 @@ tool_transcribe() {
 what=$1
 shift
 case "$what" in
-  canvas | delete | autopilot) "cmd_$what" "$@" ;;
+  canvas | checkpoint | delete | autopilot) "cmd_$what" "$@" ;;
   codex | agy | local | local_quick) "ai_$what" "$@" ;;
   image | video | voice | transcribe) "tool_$what" ;;
   *) echo "cfactory: commands.sh has no $what"; exit 2 ;;

@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
-import sample from "../../../../testdata/review-loop.json";
+import sample from "../../../../examples/review-loop/review-loop.json";
 import cases from "../../../../testdata/validation.json";
-import expected from "../../../../testdata/review-loop.md?raw";
+import expected from "../../../../examples/review-loop/review-loop.md?raw";
 import { change, redo, start, undo } from "./history";
 import { loopPath } from "./loopPath";
 import { compileMarkdown, markLoops, validate, type Workflow } from "./model";

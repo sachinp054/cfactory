@@ -1,6 +1,7 @@
 # The factory writes these itself, so formatting them would only be undone.
 /workflows/
 /testdata/
+/examples/
 # Generated.
 package-lock.json
 /ui/canvas/src-tauri/gen/

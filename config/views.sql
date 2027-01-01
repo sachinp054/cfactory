@@ -12,6 +12,17 @@ CREATE TABLE events(project TEXT, id TEXT, seq INTEGER, data TEXT);
 -- task is the small task a call was for; at is when the call began.
 CREATE TABLE logs(project TEXT, id TEXT, step TEXT, call INTEGER, seq INTEGER, data TEXT, task INTEGER, at INTEGER);
 
+-- One row for each reply of a tool that says what it cost, picked out once as its log is read.
+CREATE TABLE calls(project TEXT, id TEXT, step TEXT, call INTEGER, cost, model TEXT);
+CREATE TRIGGER priced AFTER INSERT ON logs WHEN new.data ->> 'type' = 'result' BEGIN
+  INSERT INTO calls VALUES (new.project, new.id, new.step, new.call, new.data ->> 'total_cost_usd',
+    (SELECT key FROM json_each(new.data, '$.modelUsage') ORDER BY value ->> 'costUSD' DESC LIMIT 1));
+END;
+CREATE INDEX events_of ON events(project, id, seq);
+CREATE INDEX logs_of ON logs(project, id);
+CREATE INDEX steps_of ON steps(project, id);
+CREATE INDEX calls_of ON calls(project, id, step, call);
+
 -- The picture beside each state.
 CREATE VIEW badge(state, mark) AS VALUES
   ('delivered', '✅'), ('done', '✅'), ('answered', '💬'), ('running', '🔄'), ('trying again', '🔁'), ('queued', '⏳'),
@@ -41,12 +52,6 @@ SELECT f.project, f.id, f.seq, f.step, f.then_event AS ended,
             ELSE 0 END AS seconds
 FROM following f JOIN orders o USING (project, id)
 WHERE f.event = 'step.started';
-
--- One row for each reply of a tool that says what it cost.
-CREATE VIEW calls AS
-SELECT project, id, step, call, data ->> 'total_cost_usd' AS cost,
-       (SELECT key FROM json_each(data, '$.modelUsage') ORDER BY value ->> 'costUSD' DESC LIMIT 1) AS model
-FROM logs WHERE data ->> 'type' = 'result';
 
 -- One row for each order, deleted ones too.
 CREATE VIEW facts AS

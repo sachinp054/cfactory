@@ -30,6 +30,7 @@
     {
       "name": "codex",
       "command": ["config/commands.sh", "codex"],
+      "needs": "codex",
       "modelFlag": "--model",
       "models": { "local": "gpt-6-luna", "fast": "gpt-6-luna", "standard": "gpt-6.2-sol", "strong": "gpt-6.3-astra" },
       "exhausted": "usage limit|insufficient_quota|rate limit|quota"
@@ -37,6 +38,7 @@
     {
       "name": "agy",
       "command": ["config/commands.sh", "agy"],
+      "needs": "agy",
       "modelFlag": "--model",
       "models": {
         "local": "gemini-helium-low",
@@ -49,6 +51,8 @@
     {
       "name": "local-quick",
       "command": ["config/commands.sh", "local_quick"],
+      "needs": "claude",
+      "onThisMac": true,
       "output": "claude-stream",
       "allowFlag": "--allowedTools",
       "modelFlag": "--model",
@@ -58,6 +62,8 @@
     {
       "name": "local",
       "command": ["config/commands.sh", "local"],
+      "needs": "claude",
+      "onThisMac": true,
       "output": "claude-stream",
       "allowFlag": "--allowedTools",
       "modelFlag": "--model",
