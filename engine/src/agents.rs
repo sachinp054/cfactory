@@ -6,7 +6,7 @@ use crate::Halt;
 use crate::orders::Settings;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -55,6 +55,41 @@ pub struct Tool {
     /// A model on this Mac: when it fails, that says nothing about the tools that ran out of credit.
     #[serde(default)]
     pub on_this_mac: bool,
+    /// Judged by what it gets done instead of by the clock.
+    #[serde(default)]
+    pub progress: Option<Progress>,
+}
+
+/// When a tool counts as getting nowhere. Only for one that prints a "claude-stream".
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    /// Ask whether to go on after this many steps without a new change to a file, and again after as many more.
+    pub ask_after_steps: usize,
+    /// Move on after this many steps in a row that it had done before.
+    pub end_after_repeats: usize,
+    /// Move on when it has printed nothing for this long.
+    pub end_after_silent_seconds: u64,
+}
+
+/// (steps since a file was last changed in a new way, steps in a row that only repeat earlier ones)
+pub fn getting_nowhere(printed: &str) -> (usize, usize) {
+    let (mut quiet, mut repeats, mut edits, mut seen) = (0, 0, HashSet::new(), HashSet::new());
+    for event in printed.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["type"] == "assistant") {
+        for used in event["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") {
+            let mut input = used["input"].clone();
+            input.as_object_mut().and_then(|i| i.remove("description")); // the same command in other words
+            let step = format!("{} {input}", used["name"]);
+            if (used["name"] == "Edit" || used["name"] == "Write") && edits.insert(step.clone()) {
+                (quiet, repeats) = (0, 0);
+                seen.clear(); // running the tests again after a change is not repeating oneself
+            } else {
+                quiet += 1;
+                repeats = if seen.insert(step) { 0 } else { repeats + 1 };
+            }
+        }
+    }
+    (quiet, repeats)
 }
 
 fn quarter_hour() -> f64 {
@@ -102,8 +137,15 @@ pub fn watch_for_interrupts() {
     }
 }
 
-/// Run to the end unless stop() turns true. Returns the exit code and everything printed.
-pub fn execute(run: Run, project: &Path, log: &Path, stop: &dyn Fn() -> bool, timeout: f64, text: &str) -> Result<(i32, String), Halt> {
+/// Run to the end unless stop() gives a reason not to. Returns the exit code and everything printed.
+pub fn execute(
+    run: Run,
+    project: &Path,
+    log: &Path,
+    stop: &dyn Fn() -> Option<Halt>,
+    timeout: f64,
+    text: &str,
+) -> Result<(i32, String), Halt> {
     let given = log.with_extension("in");
     fs::write(&given, text)?;
     let out = fs::File::create(log)?;
@@ -138,8 +180,8 @@ pub fn execute(run: Run, project: &Path, log: &Path, stop: &dyn Fn() -> bool, ti
         if INTERRUPTED.load(Ordering::SeqCst) {
             break Halt::Broken("interrupted".into());
         }
-        if stop() {
-            break Halt::Stopped;
+        if let Some(halt) = stop() {
+            break halt;
         }
         if Instant::now() > deadline {
             break Halt::Failed(format!("took longer than {timeout:.0} seconds"));
@@ -193,8 +235,8 @@ pub fn ask(
     prompt: &str,
     project: &Path,
     log: &Path,
-    stop: &dyn Fn() -> bool,
-    note: &mut dyn FnMut(&str) -> Result<(), Halt>,
+    stop: &dyn Fn(&Tool) -> Option<Halt>,
+    note: &mut dyn FnMut(&str, &str) -> Result<(), Halt>,
 ) -> Result<(String, Used), Halt> {
     let mut tools: Vec<&Tool> = match config.order.get(level) {
         Some(names) => names.iter().filter_map(|name| config.tools.iter().find(|t| &t.name == name)).collect(),
@@ -220,8 +262,11 @@ pub fn ask(
             command.extend(allowed.iter().map(|line| format!("Bash({line})")));
         }
         let given = if at == 0 { prompt.to_string() } else { format!("{prompt}\n{LEFT_BEHIND}\n") };
-        let limit = tool.timeout_seconds.unwrap_or(f64::MAX).min(config.timeout_seconds);
-        let why = match execute(Run::Args(&command), project, log, stop, limit, &given) {
+        let limit = match tool.progress {
+            Some(_) => f64::from(u32::MAX),
+            None => tool.timeout_seconds.unwrap_or(f64::MAX).min(config.timeout_seconds),
+        };
+        let why = match execute(Run::Args(&command), project, log, &|| stop(tool), limit, &given) {
             Ok((code, printed)) => {
                 let model = model_in(&printed).or_else(|| tool.models.get(level).cloned()).unwrap_or_default();
                 let (ok, reply, said) = read_reply(tool, code, printed);
@@ -240,6 +285,7 @@ pub fn ask(
             Err(Halt::Failed(why)) => Some(format!("{}: {why}", tool.name)), // it hung
             Err(other) => return Err(other),
         };
+        let reason = why.clone().unwrap_or_else(|| "it is out of credit".into());
         match why {
             Some(why) => {
                 cloud_broke |= !tool.on_this_mac;
@@ -250,7 +296,7 @@ pub fn ask(
         if let Some(kept) = kept {
             fs::copy(log, kept)?;
         }
-        note(&tool.name)?;
+        note(&tool.name, &reason)?;
     }
     // Worth waiting for: a tool only wants credit, and nothing but the model here went wrong.
     if out_of_credit && !cloud_broke {
@@ -364,7 +410,7 @@ mod tests {
     use super::*;
     use crate::testing::Scratch;
 
-    fn run(folder: &Scratch, line: &str, stop: &dyn Fn() -> bool, timeout: f64) -> Result<(i32, String), Halt> {
+    fn run(folder: &Scratch, line: &str, stop: &dyn Fn() -> Option<Halt>, timeout: f64) -> Result<(i32, String), Halt> {
         execute(Run::Shell(line), &folder.0, &folder.0.join("a.log"), stop, timeout, "")
     }
 
@@ -372,11 +418,11 @@ mod tests {
     fn stop_and_timeout_kill_everything_the_step_started() {
         let folder = Scratch::new();
         let line = "sleep 30 & echo $! > child; wait";
-        assert!(matches!(run(&folder, line, &|| folder.0.join("child").exists(), 20.0), Err(Halt::Stopped)));
+        assert!(matches!(run(&folder, line, &|| folder.0.join("child").exists().then_some(Halt::Stopped), 20.0), Err(Halt::Stopped)));
         let child: libc::pid_t = fs::read_to_string(folder.0.join("child")).unwrap().trim().parse().unwrap();
         thread::sleep(Duration::from_millis(200));
         assert_ne!(unsafe { libc::kill(child, 0) }, 0, "the grandchild is still alive");
-        assert!(matches!(run(&folder, "sleep 30", &|| false, 0.3), Err(Halt::Failed(why)) if why == "took longer than 0 seconds"));
+        assert!(matches!(run(&folder, "sleep 30", &|| None, 0.3), Err(Halt::Failed(why)) if why == "took longer than 0 seconds"));
     }
 
     #[test]
@@ -385,11 +431,11 @@ mod tests {
         let tools = [folder.tool("first", "echo 'Usage Limit reached'; exit 1"), folder.tool("second", "echo \"$@\"")];
         let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
         let (mut spent, log) = (Vec::new(), folder.0.join("a.log"));
-        let mut note = |tool: &str| {
+        let mut note = |tool: &str, _: &str| {
             spent.push(tool.to_string());
             Ok(())
         };
-        let reply = ask(&config, "strong", &[], "do it", &folder.0, &log, &|| false, &mut note).unwrap().0;
+        let reply = ask(&config, "strong", &[], "do it", &folder.0, &log, &|_| None, &mut note).unwrap().0;
         assert_eq!((reply.trim(), spent), ("- --model big", vec!["first".to_string()]));
     }
 
@@ -399,7 +445,7 @@ mod tests {
         for broken in ["echo boom; exit 1", "sleep 30"] {
             let tools = [folder.tool("first", broken), folder.tool("second", "echo saved")];
             let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 1, "tools": tools})).unwrap();
-            let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+            let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).unwrap().0;
             assert_eq!(reply.trim(), "saved", "{broken}");
             assert!(folder.0.join("a.log.first").exists(), "what the broken one said is kept");
         }
@@ -413,9 +459,24 @@ mod tests {
         let tools = [slow, folder.tool("second", "sleep 1; echo saved")];
         let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
         let begun = Instant::now();
-        let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+        let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).unwrap().0;
         assert_eq!(reply.trim(), "saved");
         assert!(begun.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn steps_that_change_nothing_or_repeat_are_counted() {
+        let step = |name: &str, input: Value| {
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": input}]}})
+                .to_string()
+        };
+        let test = |why: &str| step("Bash", serde_json::json!({"command": "npm test", "description": why}));
+        let edit = |to: &str| step("Edit", serde_json::json!({"file_path": "a", "new_string": to}));
+        let count = |steps: &[String]| getting_nowhere(&steps.join("\n"));
+        assert_eq!(count(&[test("try"), test("again"), test("once more")]), (3, 2));
+        assert_eq!(count(&[test("try"), edit("x"), test("try")]), (1, 0), "testing a change is progress");
+        assert_eq!(count(&[edit("x"), edit("x"), edit("x")]), (2, 1), "the same change again is not");
+        assert_eq!(count(&["not json".into(), r#"{"type":"user"}"#.into()]), (0, 0));
     }
 
     #[test]
@@ -424,7 +485,7 @@ mod tests {
         let ask_one = |script: &str| {
             let config: Config =
                 serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": [folder.tool("only", script)]})).unwrap();
-            ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).map(|(reply, _)| reply)
+            ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).map(|(reply, _)| reply)
         };
         assert!(matches!(ask_one("echo 'usage limit reached'; exit 1"), Err(Halt::OutOfCredit)));
         assert!(matches!(ask_one("echo boom; exit 1"), Err(Halt::Failed(why)) if why == "only failed with exit code 1; see a.log"));
@@ -437,7 +498,8 @@ mod tests {
         let config: Config =
             serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "order": {"fast": ["second", "first"]}, "tools": tools}))
                 .unwrap();
-        let asked = |level: &str| ask(&config, level, &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+        let asked =
+            |level: &str| ask(&config, level, &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).unwrap().0;
         assert_eq!((asked("fast").trim(), asked("standard").trim()), ("from-second", "from-first"));
     }
 
@@ -451,7 +513,7 @@ mod tests {
             local["onThisMac"] = true.into();
             let tools = [absent, folder.tool("cloud", cloud), local];
             let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
-            ask(&config, "strong", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(()))
+            ask(&config, "strong", &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(()))
         };
         assert!(matches!(asked("echo usage limit; exit 1"), Err(Halt::OutOfCredit)));
         assert!(matches!(asked("exit 1"), Err(Halt::Failed(_))), "a tool that broke is still a failure");
@@ -465,7 +527,7 @@ mod tests {
             let mut tool = folder.tool("only", "echo \"$@\"");
             tool["allowFlag"] = flag.into();
             let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": [tool]})).unwrap();
-            let reply = ask(&config, "strong", &commands, "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+            let reply = ask(&config, "strong", &commands, "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).unwrap().0;
             assert_eq!(reply.trim(), printed);
         }
     }
@@ -477,7 +539,7 @@ mod tests {
             let mut tool = folder.tool("only", script);
             tool["output"] = "claude-stream".into();
             let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": [tool]})).unwrap();
-            ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).map(|(reply, _)| reply)
+            ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).map(|(reply, _)| reply)
         };
         // Words in earlier lines must not count as running out of credit.
         let chatter = r#"echo '{"type":"assistant","text":"usage limit"}'; "#;

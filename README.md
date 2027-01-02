@@ -44,6 +44,7 @@ and order it with `/order review-loop what you want`.
 | `/workflows` `/tools` | what the factory can do           |
 | `/quality`            | whether it is getting better      |
 | `/resume` `/stop`     | carry on or halt an order         |
+| `/keep` `/switch`     | a slow model goes on, or makes way |
 | `/answer` `/delete`   | approve a step, remove an order   |
 | `/autopilot on`       | a Claude session minds the orders |
 

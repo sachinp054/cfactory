@@ -100,6 +100,22 @@
       "states": ["running", "queued", "failed", "paused", "interrupted", "waiting for you"]
     },
     {
+      "name": "/switch",
+      "icon": "🔀",
+      "where": "order",
+      "help": "give the task at hand to the next AI tool",
+      "run": ["{cfactory}", "switch", "{order}"],
+      "states": ["running"]
+    },
+    {
+      "name": "/keep",
+      "icon": "👍",
+      "where": "order",
+      "help": "let the AI tool at work go on: it is getting somewhere",
+      "run": ["{cfactory}", "keep", "{order}"],
+      "states": ["running"]
+    },
+    {
       "name": "/answer",
       "icon": "💬",
       "where": "order",

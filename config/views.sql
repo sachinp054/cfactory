@@ -42,7 +42,7 @@ FROM events;
 CREATE VIEW tries AS
 WITH following AS (
   SELECT *, lead(event) OVER w AS then_event, lead(at) OVER w AS then_at
-  FROM event WHERE event NOT IN ('reply.invalid', 'tool.exhausted', 'tool.used', 'tasks.planned') AND event NOT GLOB 'task.*'
+  FROM event WHERE event NOT IN ('reply.invalid', 'tasks.planned') AND event NOT GLOB 'task.*' AND event NOT GLOB 'tool.*'
   WINDOW w AS (PARTITION BY project, id ORDER BY seq))
 SELECT f.project, f.id, f.seq, f.step, f.then_event AS ended,
        row_number() OVER (PARTITION BY f.project, f.id, f.step ORDER BY f.seq) AS n,
@@ -232,7 +232,9 @@ said AS (
       WHEN 'task.done' THEN '✅ task done' || coalesce(' by ' || (data ->> 'tool') || ' ' || (data ->> 'model'), '') || ': ' || (data ->> 'summary')
       WHEN 'task.failed' THEN '❌ task failed: ' || (data ->> 'reason')
       WHEN 'tool.used' THEN '   by ' || trim((data ->> 'tool') || ' ' || coalesce(data ->> 'model', ''))
-      WHEN 'tool.exhausted' THEN '⚠ ' || (data ->> 'tool') || ' could not do it; the next tool takes over'
+      WHEN 'tool.exhausted' THEN '⚠ ' || (data ->> 'tool') || ' could not do it' || coalesce(' (' || (data ->> 'reason') || ')', '') || '; the next tool takes over'
+      WHEN 'tool.quiet' THEN '👀 is ' || (data ->> 'tool') || ' getting anywhere? ' || (data ->> 'reason')
+      WHEN 'tool.kept' THEN '👍 ' || (data ->> 'tool') || ' may go on'
       WHEN 'reply.invalid' THEN '⚠ the reply could not be read; asking again'
       WHEN 'approval.waiting' THEN '✋ waiting for you: ' || (data ->> 'choices')
       ELSE event || coalesce(': ' || coalesce(data ->> 'reason', data ->> 'outcome'), '') END AS line
@@ -266,7 +268,12 @@ SELECT project || ' ' || id || ' ' || seq AS _key,
        CASE status WHEN 'waiting for you' THEN question WHEN 'delivered' THEN NULL ELSE reason END AS "detail"
 FROM last
 WHERE status IN ('delivered', 'stopped', 'failed', 'interrupted', 'waiting for you')
-   OR status = 'paused' AND reason = 'no AI tool has credit';
+   OR status = 'paused' AND reason = 'no AI tool has credit'
+UNION ALL
+-- A tool at work that may be getting nowhere, until someone answers or anything else happens.
+SELECT l.project || ' ' || l.id || ' ' || l.seq, project_name, l.id, 'no progress', l.workflow, l.description, e.reason
+FROM last l JOIN event e USING (project, id, seq)
+WHERE l.status = 'running' AND e.event = 'tool.quiet';
 
 -- view: order
 -- One order: a line for the whole, then one for each step, with its tasks under it.

@@ -801,7 +801,7 @@ pub fn gist(output: &str) -> &str {
     lines().find(|l| l.starts_with("cfactory:") || l.starts_with("order ")).or_else(|| lines().last()).unwrap_or("done")
 }
 
-const USAGE: &str = "usage: cfactory [--project DIR] run WORKFLOW DESCRIPTION | pause|stop|status [ORDER] | resume [ORDER [ADVICE]] | answer ORDER CHOICE | watch [ORDER] | tool NAME | notes|describe < WORKFLOW.json\n       cfactory [--project NAME] [--order ID] [--by WHO] [--yes] \"/command ...\"  (see cfactory /help)";
+const USAGE: &str = "usage: cfactory [--project DIR] run WORKFLOW DESCRIPTION | pause|stop|status [ORDER] | switch|keep ORDER | resume [ORDER [ADVICE]] | answer ORDER CHOICE | watch [ORDER] | tool NAME | notes|describe < WORKFLOW.json\n       cfactory [--project NAME] [--order ID] [--by WHO] [--yes] \"/command ...\"  (see cfactory /help)";
 
 fn latest(project: &Path) -> Result<String, Halt> {
     let found = fs::read_dir(project.join(".cfactory/orders")).into_iter().flatten().flatten();
@@ -855,6 +855,14 @@ fn dispatch(settings: &Settings, project: &Path, words: &[&str], out: &mut dyn W
                     }
                 }
             }
+            Ok(0)
+        }
+        [verdict @ ("switch" | "keep"), id] => {
+            let order = Order::open(settings, project, id)?;
+            if !order.running() {
+                return Err(Halt::Refused(format!("Order {id} is not running")));
+            }
+            order.say_of_tool(verdict)?;
             Ok(0)
         }
         ["answer", id, choice] => {

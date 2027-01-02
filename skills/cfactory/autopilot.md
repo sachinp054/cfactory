@@ -16,6 +16,11 @@ what is the owner's to decide. CFactory's records are in `$CFACTORY_DATA`, or `~
 - **interrupted:** `cfactory --order ID '/resume'`.
 - **paused, no AI tool has credit:** wait 30 minutes (`sleep 1800` in the background), then resume.
 - **waiting for you:** ask the owner the question with its choices, and pass on their answer.
+- **no progress:** the model on this Mac has worked for long without changing a file. Answer at once, and
+  with one look: `cfactory --order ID '/monitor' | tail -60`. If it gets closer, such as reading what the task needs
+  or finding why a test fails, `cfactory --order ID '/keep'`: you are asked again later, and time does not
+  matter. If it circles, repeats itself, or reads far from the task, `cfactory --order ID '/switch'`: the next
+  tool takes over the same task, with what is done so far. Without an answer the factory switches by itself.
 - **failed:** repair it, below.
 - **delivered, stopped:** tell the owner in one line.
 

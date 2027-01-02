@@ -4,16 +4,27 @@
 //! the box does them one at a time.
 
 use crate::Halt;
-use crate::agents::{self, Config, Run};
+use crate::agents::{self, Config, Run, Tool};
 use crate::workflow::{self, Flow, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
+
+/// How often a tool at work is looked at.
+const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+/// When a tool was last looked at, and after how many quiet steps it was asked about, with whether anyone answered.
+#[derive(Clone, Copy)]
+struct Looked {
+    at: Instant,
+    asked: Option<(usize, bool)>,
+}
 
 /// Where CFactory's own settings, prompts and records are, and who is giving the orders.
 #[derive(Clone)]
@@ -469,7 +480,7 @@ impl Order {
         let line = node.detail("command").unwrap_or_default();
         let log = self.new_log(&node.id);
         let timeout = self.settings.models()?.timeout_seconds;
-        let (code, output) = agents::execute(Run::Shell(line), &self.project, &log, &|| self.control() == "stop", timeout, "")?;
+        let (code, output) = agents::execute(Run::Shell(line), &self.project, &log, &|| self.stopped(), timeout, "")?;
         let mut outcome = if code == 0 { "pass" } else { "fail" }.to_string();
         if !allowed.is_empty() {
             let find = |word: &str| allowed.iter().find(|a| a.to_lowercase() == word);
@@ -556,6 +567,8 @@ impl Order {
         let resting = resting(&self.events()?);
         names.sort_by_key(|name| resting.contains(name)); // keeps the order otherwise
         config.order.insert(level.to_string(), names);
+        fs::remove_file(self.folder.join("verdict")).ok(); // said of an earlier call
+        let looked = Cell::new(Looked { at: Instant::now(), asked: None });
         let (reply, used) = agents::ask(
             &config,
             level,
@@ -563,11 +576,62 @@ impl Order {
             prompt,
             &self.project,
             &log,
-            &|| self.control() == "stop",
-            &mut |tool| self.emit("tool.exhausted", json!({"step": node.id, "tool": tool})),
+            &|tool| self.stopped().or_else(|| self.nowhere(node, tool, &log, &looked).unwrap_or_else(Some)),
+            &mut |tool, reason| self.emit("tool.exhausted", json!({"step": node.id, "tool": tool, "reason": reason})),
         )?;
         self.emit("tool.used", json!({"step": node.id, "tool": used.tool, "model": used.model}))?;
         Ok(reply)
+    }
+
+    fn stopped(&self) -> Option<Halt> {
+        (self.control() == "stop").then_some(Halt::Stopped)
+    }
+
+    /// What someone who looked at the tool at work wants: "switch" or "keep".
+    pub fn say_of_tool(&self, verdict: &str) -> Result<(), Halt> {
+        Ok(fs::write(self.folder.join("verdict"), verdict)?)
+    }
+
+    /// Why the tool at work should make way for the next, if it should. Going in circles and silence are
+    /// plain to see; a long time without a change may be honest work, so that is asked first.
+    fn nowhere(&self, node: &Node, tool: &Tool, log: &Path, looked: &Cell<Looked>) -> Result<Option<Halt>, Halt> {
+        let Looked { at, mut asked } = looked.get();
+        if at.elapsed() < LOOK_EVERY {
+            return Ok(None);
+        }
+        let verdict = fs::read_to_string(self.folder.join("verdict")).unwrap_or_default();
+        fs::remove_file(self.folder.join("verdict")).ok();
+        let over = |why: String| Ok(Some(Halt::Failed(why)));
+        if verdict == "switch" {
+            return over("it was told to make way".into());
+        }
+        let mut waits = None;
+        if let Some(progress) = &tool.progress {
+            let silent = fs::metadata(log)?.modified()?.elapsed().unwrap_or_default().as_secs();
+            if silent >= progress.end_after_silent_seconds {
+                return over(format!("nothing came from it for {silent} seconds"));
+            }
+            let (quiet, repeats) = agents::getting_nowhere(&String::from_utf8_lossy(&fs::read(log)?));
+            if repeats >= progress.end_after_repeats {
+                return over(format!("it did {repeats} things in a row that it had done before"));
+            }
+            asked = asked.filter(|(then, _)| quiet >= *then); // it has changed something since
+            if let (Some((_, answered)), "keep") = (&mut asked, verdict.as_str()) {
+                *answered = true;
+                self.emit("tool.kept", json!({"step": node.id, "tool": tool.name, "by": self.settings.by}))?;
+            }
+            let due = asked.map_or(0, |(then, _)| then) + progress.ask_after_steps;
+            if quiet >= due {
+                let why = format!("{quiet} steps without changing a file");
+                if asked.is_some_and(|(_, answered)| !answered) {
+                    return over(format!("{why}, and nobody said to keep it"));
+                }
+                self.emit("tool.quiet", json!({"step": node.id, "tool": tool.name, "reason": why}))?;
+                waits = Some((quiet, false));
+            }
+        }
+        looked.set(Looked { at: Instant::now(), asked: waits.or(asked) });
+        Ok(None)
     }
 
     fn prompt(&self, node: &Node, allowed: &[String]) -> Result<String, Halt> {
@@ -870,13 +934,13 @@ impl Order {
             let prompt = self.task_prompt(tasks, n, &why)?;
             let reply = agent(self, &at, &prompt);
             let events = self.events()?;
-            let used = events
-                .iter()
-                .rev()
-                .take_while(|e| e["event"] != "task.started" && e["event"] != "task.retry")
-                .find(|e| e["event"] == "tool.used");
+            let this_go = || events.iter().rev().take_while(|e| e["event"] != "task.started" && e["event"] != "task.retry");
+            let used = this_go().find(|e| e["event"] == "tool.used");
             let (tool, model) = used.map_or((Value::Null, Value::Null), |u| (u["tool"].clone(), u["model"].clone()));
-            tried = format!("{tried} {}", tool.as_str().unwrap_or_default());
+            // One that broke or got nowhere has had its go as well: a stronger model comes before it again.
+            for had in this_go().filter(|e| e["event"] == "tool.used" || e["event"] == "tool.exhausted") {
+                tried = format!("{tried} {}", had["tool"].as_str().unwrap_or_default());
+            }
             why = match reply {
                 Err(Halt::Failed(reason)) => reason,
                 // Others have had a go, so this is one more that did not work, not a reason to wait.
@@ -916,7 +980,7 @@ impl Order {
         let words: Vec<String> = task.check.split_whitespace().map(String::from).collect();
         let log = self.new_log(&node.id);
         let timeout = self.settings().models()?.task_timeout_seconds;
-        let (code, output) = agents::execute(Run::Args(&words), &self.project, &log, &|| self.control() == "stop", timeout, "")?;
+        let (code, output) = agents::execute(Run::Args(&words), &self.project, &log, &|| self.stopped(), timeout, "")?;
         Ok(if code == 0 { Ok(true) } else { Err(agents::tail(&output, 1500).to_string()) })
     }
 
@@ -1431,6 +1495,66 @@ mod tasks_tests {
         assert_eq!((tools("tool.used"), tools("tool.exhausted")), (vec!["a".into(), "b".into(), "c".into()], vec!["d".to_string()]));
         let failed = events.iter().find(|e| e["event"] == "task.failed").unwrap();
         assert_eq!(failed["reason"], "too hard", "the real reason is kept");
+    }
+
+    #[test]
+    fn a_tool_that_broke_on_a_task_has_had_its_go() {
+        let folder = Scratch::new();
+        let order = order(&folder);
+        let gives_up = r#"cat >/dev/null; echo '{"outcome": "failed", "summary": "too hard"}'"#;
+        folder.config(&[folder.tool("a", "exit 1"), folder.tool("b", gives_up), folder.tool("c", gives_up)]);
+        let mut planned = vec![planned(), done("no list")];
+        let state = order.drive(&mut |order, node, prompt| match planned.pop() {
+            Some(reply) => reply,
+            None => Order::use_tools(order, node, prompt),
+        });
+        assert_eq!(state.unwrap(), "failed");
+        let events = order.events().unwrap();
+        let first = events.iter().skip_while(|e| e["event"] != "task.started").take_while(|e| e["event"] != "task.failed");
+        let asked: Vec<&str> =
+            first.filter(|e| e["event"] == "tool.used" || e["event"] == "tool.exhausted").filter_map(|e| e["tool"].as_str()).collect();
+        assert_eq!(asked[..3], ["a", "b", "c"], "not a again before c");
+    }
+
+    /// A tool that takes three steps and waits, then three more, and then answers; and what someone said after the alarm.
+    fn watched(verdict: Option<&str>) -> Vec<Value> {
+        let folder = Scratch::new();
+        let order = folder.order(&[json!({"id": "a", "title": "a"})], &[]).unwrap();
+        let step = |n: u32| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": n}}]}});
+        let some = |from: u32| (from..from + 3).map(|n| format!("echo '{}'; ", step(n))).collect::<String>();
+        let reply = json!({"type": "result", "is_error": false, "result": r#"{"outcome": "done", "summary": "ok"}"#});
+        let mut slow = folder.tool("slow", &format!("{}sleep 2; {}sleep 2; echo '{reply}'", some(0), some(3)));
+        slow["output"] = "claude-stream".into();
+        slow["progress"] = json!({"askAfterSteps": 3, "endAfterRepeats": 50, "endAfterSilentSeconds": 60});
+        folder.config(&[slow, folder.tool("next", r#"echo '{"outcome": "done", "summary": "ok"}'"#)]);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (begun, mut told) = (Instant::now(), 0);
+                while begun.elapsed() < Duration::from_secs(4) {
+                    let alarms = order.events().unwrap().iter().filter(|e| e["event"] == "tool.quiet").count();
+                    if let Some(verdict) = verdict.filter(|_| alarms > told) {
+                        order.say_of_tool(verdict).unwrap();
+                        told = alarms;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            });
+            assert_eq!(order.drive(&mut Order::use_tools).unwrap(), "completed");
+        });
+        order.events().unwrap().into_iter().filter(|e| e["event"].as_str().unwrap().starts_with("tool.")).collect()
+    }
+
+    #[test]
+    fn a_tool_that_gets_nowhere_is_asked_about_and_makes_way_unless_it_is_kept() {
+        let kinds = |events: &[Value]| events.iter().map(|e| e["event"].as_str().unwrap()[5..].to_string()).collect::<Vec<_>>().join(" ");
+        let switched = watched(Some("switch"));
+        assert_eq!(kinds(&switched), "quiet exhausted used");
+        assert_eq!((&switched[1]["reason"], &switched[2]["tool"]), (&json!("slow: it was told to make way"), &json!("next")));
+        let kept = watched(Some("keep"));
+        assert_eq!(kinds(&kept), "quiet kept quiet kept used");
+        assert_eq!(kept[4]["tool"], "slow", "it was left to finish");
+        let unanswered = watched(None);
+        assert_eq!(kinds(&unanswered), "quiet exhausted used", "the factory does not wait for an answer");
     }
 
     #[test]
