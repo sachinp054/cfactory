@@ -43,7 +43,11 @@ task to the next tool only when that model goes in circles or gets nowhere, neve
 3. Change project files yourself only when the step could not, such as a missing setting for a command step.
 4. If a step needs a command that neither `config/allow.json` in the repo nor `allow.json` has, ask the
    owner before adding it.
-5. When `cfactory` refuses, or a third repair fails, tell the owner the cause and what you tried, and leave it.
+5. **A port is taken by a leftover** ("already used", `EADDRINUSE`): find it with `lsof -nP -iTCP:PORT -sTCP:LISTEN`. It is
+   stale when its parent is process 1 (`ps -o ppid= -p PID`), its working folder is inside this project
+   (`lsof -a -p PID -d cwd`), and it started during an earlier turn of an order. Then stop it with `kill PID`, and
+   go on: the owner allows this. Leave anything else alone, and give the step another port instead.
+6. When `cfactory` refuses, or a third repair fails, tell the owner the cause and what you tried, and leave it.
 
 ## The owner
 

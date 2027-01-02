@@ -71,14 +71,22 @@ From a script or another folder: `cfactory --project app "/order NAME what you w
 ## Safety
 
 > [!WARNING]
-> Agents run code on your Mac, as you. The list of allowed commands (`config/allow.json`, and per project
-> `~/.cfactory/allow.json`) prevents accidents; it is **not a security boundary**. An agent that can edit files and
-> run `npm test` or `cargo test` can run anything it writes. Only give CFactory projects and orders you trust.
+> Agents run code on your Mac, as you. A fence keeps them to the project's folder, but they can use the internet and
+> change anything in the project. Only give CFactory projects and orders you trust.
 
-- Codex and agy run commands inside their own sandboxes and cannot write in `.git`; their commits are made for
-  them, with git hooks off. A test that needs a local port or a browser is blocked there. Codex then asks to run
-  it outside, which its own automatic reviewer decides; agy cannot. What stays blocked is reported as blocked,
-  not as failed, and the factory runs each task's check itself.
+- Every AI tool, the model on this Mac included, and every task's check run inside the same fence (`config/fence.sb`),
+  which macOS enforces. Inside it they may run any command, open local ports, use a browser and commit. They can
+  write only in the project, in temporary folders and in the tool's own folder; they cannot change git's hooks or settings
+  or the factory's records, read your keys or another tool's folder, or stop programs they did not start.
+- What the fence does not stop: a tool using the internet, or reading its own login or the Mac's keychain, where
+  tools keep theirs. The steps that run a command of yours, or make pictures, video and voice, are not fenced.
+- A tool you add to `config/models.json` is fenced from its first task. If it keeps its files in an unusual place,
+  name that in `home`; switches to turn off its own sandbox and questions go in `fencedArgs`, since one sandbox cannot run
+  inside another. `"fence": false` leaves it out.
+- Where no fence can be put up, work goes on without one, and the order's log says so. Tools then have only their own
+  sandbox or the list of allowed commands (`config/allow.json`, and per project `~/.cfactory/allow.json`), which
+  prevents accidents and is no security boundary.
+- When a tool's turn ends, what it left running is stopped.
 - The autopilot's Claude Code asks you before it acts in your name. That stops mistakes, not a determined agent.
 - Before an order touches a git project, its files (ignored ones apart) are saved as `refs/cfactory/ORDER`.
   See what changed with `git diff refs/cfactory/ORDER`, and bring a file back with

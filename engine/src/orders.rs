@@ -98,9 +98,11 @@ impl Settings {
         let text = fs::read_to_string(&self.config).map_err(|e| broken(e.to_string()))?;
         let mut config: Config = serde_json::from_str(&text).map_err(|e| broken(e.to_string()))?;
         // A program given by a relative path is one of CFactory's own, wherever the step runs.
-        for program in config.tools.iter_mut().filter_map(|t| t.command.first_mut()).filter(|p| p.contains('/')) {
+        let programs = config.tools.iter_mut().flat_map(|t| [t.command.first_mut(), t.before.first_mut()]).flatten();
+        for program in programs.filter(|p| p.contains('/')) {
             *program = self.home.join(&*program).display().to_string(); // joining keeps a full path as it is
         }
+        config.fence = self.home.join("config/fence.sb");
         Ok(config)
     }
 }
@@ -584,7 +586,7 @@ impl Order {
             &|tool| begins(tool).or_else(|| self.stopped()).or_else(|| self.nowhere(node, tool, &log, &looked).unwrap_or_else(Some)),
             &mut |tool, reason| self.emit("tool.exhausted", json!({"step": node.id, "tool": tool, "reason": reason})),
         )?;
-        self.emit("tool.used", json!({"step": node.id, "tool": used.tool, "model": used.model}))?;
+        self.emit("tool.used", json!({"step": node.id, "tool": used.tool, "model": used.model, "fenced": used.fenced}))?;
         Ok(reply)
     }
 
@@ -1001,8 +1003,10 @@ impl Order {
         }
         let words: Vec<String> = task.check.split_whitespace().map(String::from).collect();
         let log = self.new_log(&node.id);
-        let timeout = self.settings().models()?.task_timeout_seconds;
-        let (code, output) = agents::execute(Run::Args(&words), &self.project, &log, &|| self.stopped(), timeout, "")?;
+        let config = self.settings().models()?;
+        // The same fence the tools work in, so that both see the same result.
+        let words = agents::fenced(&config, None, &words, &self.project, &log).unwrap_or(words);
+        let (code, output) = agents::execute(Run::Args(&words), &self.project, &log, &|| self.stopped(), config.task_timeout_seconds, "")?;
         Ok(if code == 0 { Ok(true) } else { Err(agents::tail(&output, 1500).to_string()) })
     }
 

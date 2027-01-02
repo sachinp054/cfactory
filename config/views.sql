@@ -206,13 +206,13 @@ done AS (
         WHEN 'WebSearch' THEN '🌐 search the web: ' || (c ->> '$.input.query')
         ELSE '🔧 ' || (c ->> 'name') || ' ' || coalesce(c ->> '$.input.pattern', c ->> '$.input.file_path', c ->> '$.input.url', '') END
       -- Of what came back, only failures and the end of what a command printed.
-      WHEN type = 'user' AND c ->> 'is_error' THEN '   ✗ ' || substr(back, 1, 400)
+      WHEN type = 'user' AND c ->> 'is_error' THEN iif(back LIKE '%operation not permitted%', '   🚧 blocked: ', '   ✗ ') || substr(back, 1, 400)
       WHEN type = 'user' AND back != '' AND EXISTS (SELECT 1 FROM used u WHERE u.step = told.step AND u.call = told.call
                                                     AND u.use = c ->> 'tool_use_id' AND u.name = 'Bash') THEN '   ↳ ' || substr(back, -300)
       WHEN item ->> 'type' = 'command_execution' THEN
         '💻 $ ' || replace(item ->> 'command', '/bin/zsh -lc ', '')
         || iif(item ->> 'aggregated_output' != '' OR item ->> 'exit_code' != 0,
-               char(10) || iif(item ->> 'exit_code' = 0, '   ↳ ', '   ✗ ') || substr(rtrim(item ->> 'aggregated_output', char(10)), -300), '')
+               char(10) || CASE WHEN item ->> 'exit_code' = 0 THEN '   ↳ ' WHEN item ->> 'aggregated_output' LIKE '%operation not permitted%' THEN '   🚧 blocked: ' ELSE '   ✗ ' END || substr(rtrim(item ->> 'aggregated_output', char(10)), -300), '')
       WHEN item ->> 'type' = 'file_change' THEN
         '📝 change ' || (SELECT group_concat(value ->> 'path', ', ') FROM json_each(item, '$.changes'))
       WHEN item ->> 'type' = 'web_search' THEN '🌐 search the web: ' || (item ->> 'query')
@@ -237,7 +237,7 @@ said AS (
       WHEN 'task.retry' THEN '🔁 did not pass' || coalesce(' (' || (data ->> 'tool') || ' ' || (data ->> 'model') || ')', '') || ': ' || (data ->> 'reason')
       WHEN 'task.done' THEN '✅ task done' || coalesce(' by ' || (data ->> 'tool') || ' ' || (data ->> 'model'), '') || ': ' || (data ->> 'summary')
       WHEN 'task.failed' THEN '❌ task failed: ' || (data ->> 'reason')
-      WHEN 'tool.used' THEN '   by ' || trim((data ->> 'tool') || ' ' || coalesce(data ->> 'model', ''))
+      WHEN 'tool.used' THEN '   by ' || trim((data ->> 'tool') || ' ' || coalesce(data ->> 'model', '')) || iif(data ->> 'fenced' = 0, ' 🚧 without the fence', '')
       WHEN 'tool.exhausted' THEN '⚠ ' || (data ->> 'tool') || ' could not do it' || coalesce(' (' || (data ->> 'reason') || ')', '') || '; the next tool takes over'
       WHEN 'tool.started' THEN '   ' || (data ->> 'tool') || ' takes it on'
       WHEN 'tool.quiet' THEN '👀 is ' || (data ->> 'tool') || ' getting anywhere? ' || (data ->> 'reason')

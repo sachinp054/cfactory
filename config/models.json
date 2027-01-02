@@ -24,7 +24,9 @@
         "WebSearch"
       ],
       "output": "claude-stream",
+      "home": ["~/.claude", "~/Library/Caches/claude-cli-nodejs"],
       "allowFlag": "--allowedTools",
+      "fencedArgs": ["--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git stash *)", "Bash(git stash)", "Bash(git reset --hard *)", "Bash(git clean *)", "Bash(git push *)"],
       "modelFlag": "--model",
       "models": { "local": "haiku", "fast": "haiku", "standard": "sonnet", "strong": "opus" },
       "exhausted": "usage limit|credit balance|rate limit|quota"
@@ -33,6 +35,8 @@
       "name": "codex",
       "command": ["config/commands.sh", "codex"],
       "needs": "codex",
+      "fence": false,
+      "fencedArgs": ["--dangerously-bypass-approvals-and-sandbox"],
       "modelFlag": "--model",
       "models": { "local": "gpt-6-luna", "fast": "gpt-6-luna", "standard": "gpt-6.2-sol", "strong": "gpt-6.3-astra" },
       "exhausted": "usage limit|insufficient_quota|rate limit|quota"
@@ -41,6 +45,8 @@
       "name": "agy",
       "command": ["config/commands.sh", "agy"],
       "needs": "agy",
+      "home": ["~/.gemini", "~/Library/Application Support/Antigravity"],
+      "fencedArgs": ["--dangerously-skip-permissions"],
       "modelFlag": "--model",
       "models": {
         "local": "gemini-helium-low",
@@ -53,11 +59,14 @@
     {
       "name": "local-quick",
       "command": ["config/commands.sh", "local_quick"],
+      "before": ["config/commands.sh", "load"],
       "progress": { "askAfterSteps": 25, "endAfterRepeats": 8, "endAfterSilentSeconds": 300 },
       "needs": "claude",
       "onThisMac": true,
       "output": "claude-stream",
+      "home": ["~/.claude", "~/Library/Caches/claude-cli-nodejs"],
       "allowFlag": "--allowedTools",
+      "fencedArgs": ["--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git stash *)", "Bash(git stash)", "Bash(git reset --hard *)", "Bash(git clean *)", "Bash(git push *)"],
       "modelFlag": "--model",
       "models": {},
       "exhausted": "a^"
@@ -65,11 +74,14 @@
     {
       "name": "local",
       "command": ["config/commands.sh", "local"],
+      "before": ["config/commands.sh", "load"],
       "progress": { "askAfterSteps": 25, "endAfterRepeats": 8, "endAfterSilentSeconds": 300 },
       "needs": "claude",
       "onThisMac": true,
       "output": "claude-stream",
+      "home": ["~/.claude", "~/Library/Caches/claude-cli-nodejs"],
       "allowFlag": "--allowedTools",
+      "fencedArgs": ["--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git stash *)", "Bash(git stash)", "Bash(git reset --hard *)", "Bash(git clean *)", "Bash(git push *)"],
       "modelFlag": "--model",
       "models": {},
       "exhausted": "a^"
