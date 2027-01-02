@@ -391,11 +391,24 @@ mod tests {
         assert_eq!(
             listed,
             [
-                "3 | ✋ waiting for you | w | 0:00:00 | do it",
-                "2 | ❌ failed | w | 0:00:10 | do it",
-                "1 | ✅ delivered | w | 0:00:30 | do it"
+                " | 3 | ✋ waiting for you | w | 0:00:00 | do it",
+                " | 2 | ❌ failed | w | 0:00:10 | do it",
+                " | 1 | ✅ delivered | w | 0:00:30 | do it"
             ]
         );
+    }
+
+    #[test]
+    fn orders_are_listed_as_they_will_be_worked() {
+        let folder = sample();
+        for (id, at) in [("7", 20), ("8", 10), ("9", 30)] {
+            order(&folder, "orders", id, &[(at, queued())]);
+        }
+        // One sent back goes before those that were there first.
+        order(&folder, "orders", "6", &[(40, queued()), (41, e("order.failed", "")), (50, json!({"event": "order.queued", "by": "you"}))]);
+        let turns: Vec<String> =
+            rows(&folder, "orders", None).iter().map(|r| r.split(" | ").skip(1).take(2).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(turns, [" 3", " 2", "1 · next 6", "2 8", "3 7", "4 9", " 1"]);
     }
 
     #[test]

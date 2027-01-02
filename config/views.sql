@@ -433,12 +433,22 @@ FROM said ORDER BY seq DESC;
 
 
 -- view: orders
-SELECT '📁 ' || project_name AS "project", id AS "order",
+-- Each project's orders as they are worked: what is at hand, then the queue in its order, then what is over.
+WITH placed AS (
+  SELECT *,
+    CASE WHEN ended AND state != 'queued' AND state != 'failed' THEN 2 WHEN state = 'queued' THEN 1 ELSE 0 END AS part,
+    -- One that was sent back goes before the new ones.
+    (SELECT by FROM event e WHERE (e.project, e.id) = (facts.project, facts.id) AND event = 'order.queued' ORDER BY seq DESC LIMIT 1) IS NOT NULL AS again,
+    (SELECT min(at) FROM event e WHERE (e.project, e.id) = (facts.project, facts.id)) AS since
+  FROM facts WHERE NOT deleted AND (:project IS NULL OR project = :project)),
+lined AS (SELECT *, row_number() OVER (PARTITION BY project, part ORDER BY again DESC, since, id) AS place FROM placed)
+SELECT '📁 ' || project_name AS "project",
+       CASE WHEN state = 'running' THEN 'now' WHEN part = 1 THEN place || iif(place = 1, ' · next', '') ELSE '' END AS "turn",
+       id AS "order",
        coalesce((SELECT mark || ' ' FROM badge b WHERE b.state = status), '') || status AS "status", workflow AS "workflow", time AS "time",
-       title AS "what", project AS _project, id AS _order
-FROM facts
-WHERE NOT deleted AND (:project IS NULL OR project = :project)
-ORDER BY project_name, project, id DESC;
+       title AS "what", project AS _project, id AS _order, part AS _part
+FROM lined
+ORDER BY project_name, project, part, iif(part = 1, place, 0), id DESC;
 
 -- view: projects
 SELECT '📁 ' || p.name AS "project",

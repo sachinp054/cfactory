@@ -119,6 +119,14 @@ small {
 .row + .row {
   border-top: 1px solid var(--back);
 }
+.mark {
+  min-width: 1.4em;
+  text-align: center;
+  color: var(--quiet);
+}
+section + section {
+  margin-top: 28px;
+}
 .name {
   flex: 1;
   min-width: 0;

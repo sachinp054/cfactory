@@ -332,6 +332,54 @@ function PartPage({ at }: { at: At }) {
   );
 }
 
+/** Every project's orders as they are worked: now, next in their order, and those that are over folded away. */
+function OrdersPage({ at, go }: { at: At; go: Go }) {
+  const { answer, error } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
+  if (!answer) return <p className={error ? "error" : "quiet"}>{error || "Looking…"}</p>;
+  const all = named(answer.tables[0]);
+  const projects = [...new Set(all.map((row) => row._project))].map((path) => all.filter((row) => row._project === path));
+  // Those with work at hand or waiting come first.
+  projects.sort((a, b) => Number(a[0]._part) - Number(b[0]._part));
+  const show = (rows: typeof all) => (
+    <div className="rows">
+      {rows.map((row) => (
+        <Row
+          key={row._order}
+          mark={row._part === "1" ? row.turn.split(" ")[0] : markOf(row.status)}
+          name={row.what}
+          more={row._part === "1" ? "" : row.status.replace(/^\S+ /, "")}
+          time={row._part === "1" ? "" : short(row.time)}
+          open={() => go({ c: answer.opens, project: row._project, order: row._order })}
+        />
+      ))}
+    </div>
+  );
+  return (
+    <>
+      {all.length === 0 && <p className="quiet">Nothing here yet.</p>}
+      {projects.map((rows) => {
+        const [hand, queue, over] = ["0", "1", "2"].map((part) => rows.filter((row) => row._part === part));
+        const held = hand.find((row) => !row.status.endsWith("running"));
+        return (
+          <section key={rows[0]._project}>
+            <h2>{rows[0].project}</h2>
+            {hand.length > 0 && <h3>{held ? "Needs attention" : "Now"}</h3>}
+            {hand.length > 0 && show(hand)}
+            {queue.length > 0 && <h3>{held ? "Next, once that is settled" : "Next, in this order"}</h3>}
+            {queue.length > 0 && show(queue)}
+            {over.length > 0 && (
+              <details open={hand.length + queue.length === 0 && projects.length === 1}>
+                <summary>Finished ({over.length})</summary>
+                {show(over)}
+              </details>
+            )}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
 function List({ at, go }: { at: At; go: Go }) {
   const { answer, error } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
 
@@ -372,7 +420,9 @@ function Orders() {
         {trail.length > 1 && <button onClick={back}>‹ Back</button>}
         <h1>{trail.length === 1 ? "Orders" : at.c === "/show" ? "Order" : (at.name ?? "Order")}</h1>
       </header>
-      {at.c === "/show" ? (
+      {at.c === "/orders" ? (
+        <OrdersPage key={key} at={at} go={go} />
+      ) : at.c === "/show" ? (
         <OrderPage key={key} at={at} go={go} back={back} />
       ) : at.c === "/tasks" ? (
         <TasksPage key={key} at={at} go={go} />
