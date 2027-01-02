@@ -34,7 +34,6 @@
       "name": "codex",
       "command": ["config/commands.sh", "codex"],
       "needs": "codex",
-      "fence": false,
       "fencedArgs": ["--dangerously-bypass-approvals-and-sandbox"],
       "modelFlag": "--model",
       "models": { "local": "gpt-6-luna", "fast": "gpt-6-luna", "standard": "gpt-6.2-sol", "strong": "gpt-6.3-astra" },
