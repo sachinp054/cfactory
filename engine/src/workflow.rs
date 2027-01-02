@@ -315,7 +315,7 @@ fn ask(
     fs::create_dir_all(&folder)?;
     let mut tools = settings.models()?;
     tools.timeout_seconds = seconds; // saving should not hang
-    let reply = agents::ask(&tools, level, &[], &prompt, &folder, &folder.join("ask.log"), &|| false, &mut |_| Ok(()));
+    let reply = agents::ask(&tools, level, &[], &prompt, &folder, &folder.join("ask.log"), &|_| None, &mut |_, _| Ok(()));
     fs::remove_dir_all(&folder).ok();
     let (reply, _) = reply?;
     let answered = reply.match_indices('[').find_map(|(start, _)| {

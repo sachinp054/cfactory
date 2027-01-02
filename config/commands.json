@@ -48,6 +48,23 @@
       "opens": "/monitor"
     },
     {
+      "name": "/tasks",
+      "icon": "📝",
+      "where": "order",
+      "help": "the small tasks of this order: now, next and done",
+      "views": ["tasks"],
+      "keeps": "order",
+      "opens": "/monitor"
+    },
+    {
+      "name": "/tries",
+      "icon": "🔁",
+      "where": "order",
+      "help": "who had a go at this step or task, and how that ended",
+      "views": ["tries"],
+      "keeps": "part"
+    },
+    {
       "name": "/monitor",
       "icon": "📡",
       "where": "order",
@@ -98,6 +115,22 @@
       "help": "stop this order",
       "run": ["{cfactory}", "stop", "{order}"],
       "states": ["running", "queued", "failed", "paused", "interrupted", "waiting for you"]
+    },
+    {
+      "name": "/switch",
+      "icon": "🔀",
+      "where": "order",
+      "help": "give the task at hand to the next AI tool",
+      "run": ["{cfactory}", "switch", "{order}"],
+      "states": ["running"]
+    },
+    {
+      "name": "/keep",
+      "icon": "👍",
+      "where": "order",
+      "help": "let the AI tool at work go on: it is getting somewhere",
+      "run": ["{cfactory}", "keep", "{order}"],
+      "states": ["running"]
     },
     {
       "name": "/answer",

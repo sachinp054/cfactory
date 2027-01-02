@@ -1,0 +1,60 @@
+; The fence around every AI tool and every task's check, the same for all: free inside the project, no harm outside it.
+; macOS enforces it, for whatever the tool starts as well. The last rule that matches wins.
+; The engine (agents.rs, fenced) gives PROJECT, HOME, TEMP, CACHE and LOG, and the rules for TOOL FOLDERS.
+(version 1)
+(allow default)
+
+; ---- Writing: the project, temporary folders, and what package managers download ----
+(deny file-write*)
+(allow file-write*
+  (subpath (param "PROJECT"))
+  (subpath (param "TEMP"))
+  (subpath (param "CACHE"))
+  (subpath "/private/tmp")
+  (subpath "/dev")
+  (subpath (string-append (param "HOME") "/.npm/_cacache"))
+  (subpath (string-append (param "HOME") "/.npm/_logs"))
+  (subpath (string-append (param "HOME") "/.cargo/registry"))
+  (subpath (string-append (param "HOME") "/.cargo/git")))
+
+; What git would run later, outside the fence, and the factory's own records. A tool may write beside its log.
+(deny file-write*
+  (subpath (string-append (param "PROJECT") "/.git/hooks"))
+  (literal (string-append (param "PROJECT") "/.git/config"))
+  (subpath (string-append (param "PROJECT") "/.cfactory")))
+(allow file-write* (prefix (param "LOG")))
+
+; ---- Reading: everything but keys and logins ----
+(deny file-read* file-write*
+  (subpath (string-append (param "HOME") "/.ssh"))
+  (subpath (string-append (param "HOME") "/.aws"))
+  (subpath (string-append (param "HOME") "/.gnupg"))
+  (subpath (string-append (param "HOME") "/.kube"))
+  (subpath (string-append (param "HOME") "/.docker"))
+  (subpath (string-append (param "HOME") "/.config/gh"))
+  (subpath (string-append (param "HOME") "/.config/gcloud"))
+  (subpath (string-append (param "HOME") "/.cfactory"))
+  (literal (string-append (param "HOME") "/.netrc"))
+  (literal (string-append (param "HOME") "/.npmrc"))
+  (literal (string-append (param "HOME") "/.git-credentials"))
+  (regex #"/\.[a-z]*sh_history$"))
+
+; Each tool has its own folder, and none sees another's. The engine puts these rules here:
+;; TOOL FOLDERS
+; What a tool reads there at its next start, perhaps outside the fence, stays as it is.
+(deny file-write* (regex #"^/Users/[^/]+/\.[^/]+/(settings[^/]*\.json|config\.toml|hooks|skills|commands|plugins|packages|bin|[A-Z]+\.md)(/|$)"))
+
+; ---- Ways round the fence ----
+; Programs that hand out the GitHub login, and those that have something else run a command, now or later.
+; The Mac's keychain stays open, as tools keep their own login there.
+(deny process-exec*
+  (regex #"/(gh|git-credential-[^/]*)$")
+  (regex #"^/usr/bin/(osascript|open|crontab|at|batch|automator|shortcuts)$")
+  (literal "/bin/launchctl"))
+(deny network-outbound (remote unix-socket (path-regex #"^/private/tmp/com\.apple\.launchd\.")))
+; It may stop what it started, and nothing else on this Mac.
+(deny signal)
+(allow signal (target self) (target pgrp) (target children) (target same-sandbox))
+(deny appleevent-send)
+(deny lsopen)
+(deny job-creation)

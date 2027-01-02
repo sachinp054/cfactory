@@ -391,11 +391,24 @@ mod tests {
         assert_eq!(
             listed,
             [
-                "3 | ✋ waiting for you | w | 0:00:00 | do it",
-                "2 | ❌ failed | w | 0:00:10 | do it",
-                "1 | ✅ delivered | w | 0:00:30 | do it"
+                " | 3 | ✋ waiting for you | w | 0:00:00 | do it",
+                " | 2 | ❌ failed | w | 0:00:10 | do it",
+                " | 1 | ✅ delivered | w | 0:00:30 | do it"
             ]
         );
+    }
+
+    #[test]
+    fn orders_are_listed_as_they_will_be_worked() {
+        let folder = sample();
+        for (id, at) in [("7", 20), ("8", 10), ("9", 30)] {
+            order(&folder, "orders", id, &[(at, queued())]);
+        }
+        // One sent back goes before those that were there first.
+        order(&folder, "orders", "6", &[(40, queued()), (41, e("order.failed", "")), (50, json!({"event": "order.queued", "by": "you"}))]);
+        let turns: Vec<String> =
+            rows(&folder, "orders", None).iter().map(|r| r.split(" | ").skip(1).take(2).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(turns, [" 3", " 2", "1 · next 6", "2 8", "3 7", "4 9", " 1"]);
     }
 
     #[test]
@@ -442,15 +455,81 @@ mod tests {
             ],
         );
         let shown = rows(&folder, "order", Some("5"));
+        assert_eq!(shown[2..], ["Check (2 of 3 left) | ❌ failed | 0:02:10 |  |  | task 2 failed",]);
         assert_eq!(
-            shown[2..],
+            rows(&folder, "tasks", Some("5")),
             [
-                "Check | ❌ failed | 0:02:10 |  |  | task 2 failed",
-                "  ✅ 1. one | ✅ done | 0:01:30 | local qwen |  | check passed: made it",
-                "  ❌ 2. two | ❌ failed | 0:00:30 | (local) |  | no luck",
-                "  ⚪ 3. three | ⚪ not started |  | (standard) |  | ",
+                "2. two | ❌ failed | 0:00:30 | (local) | no luck",
+                "3. three | ⚪ not started |  | (standard) | ",
+                "1. one | ✅ done | 0:01:30 | local qwen | check passed: made it",
             ]
         );
+    }
+
+    #[test]
+    fn work_that_came_back_says_which_round_it_is_and_who_had_a_go() {
+        let folder = sample();
+        let on = |event: &str, step: &str, more: Value| {
+            let mut all = json!({"event": event, "step": step});
+            for (key, value) in more.as_object().into_iter().flatten() {
+                all[key] = value.clone();
+            }
+            all
+        };
+        let task = |event: &str, n: u64, more: Value| {
+            on(
+                event,
+                "a",
+                [json!({"task": n}), more].iter().fold(json!({}), |mut all, part| {
+                    part.as_object().unwrap().iter().for_each(|(k, v)| all[k] = v.clone());
+                    all
+                }),
+            )
+        };
+        let tasks: Vec<Value> = (1..=11).map(|n| json!({"title": format!("{n:02} make {n}"), "do": "x"})).collect();
+        let mut events = vec![
+            (0, queued()),
+            (0, e("order.started", "")),
+            (0, json!({"event": "tasks.planned", "step": "b", "for": "a", "tasks": tasks})),
+            (0, e("step.started", "a")),
+            (0, task("task.started", 1, json!({}))),
+            (5, on("tool.exhausted", "a", json!({"tool": "local", "reason": "local: it went in circles"}))),
+            (9, on("tool.used", "a", json!({"tool": "codex"}))),
+            (9, task("task.retry", 1, json!({"tool": "codex", "reason": "a test failed"}))),
+            (20, task("task.done", 1, json!({"tool": "agy", "summary": "made it", "checked": true}))),
+        ];
+        events.extend((2..=11).flat_map(|n| {
+            [(20, task("task.started", n, json!({}))), (20, task("task.done", n, json!({"tool": "codex", "summary": "ok"})))]
+        }));
+        events.extend([
+            (30, on("step.done", "a", json!({"outcome": "done", "summary": "all made"}))),
+            (30, e("step.started", "b")),
+            (40, on("step.done", "b", json!({"outcome": "fix it", "summary": "one is wrong", "loop": true, "next": "a"}))),
+            (40, e("step.started", "a")),
+            (40, e("order.paused", "")),
+        ]);
+        order(&folder, "orders", "6", &events);
+        let shown = rows(&folder, "order", Some("6"));
+        assert!(shown[1].starts_with("Build · round 2 | ⚡ cut off"), "{shown:?}");
+        assert!(shown[2].starts_with("Check | 🔁 sent back | 0:00:10"), "{shown:?}");
+        let listed = rows(&folder, "tasks", Some("6"));
+        assert!(listed[0].starts_with("Put right what was sent back | ⚡ cut off") && listed[0].ends_with("one is wrong"), "{listed:?}");
+        assert!(listed[2].starts_with("2. make 2") && listed[11].starts_with("11. make 11"), "in number order: {listed:?}");
+        let (settings, project) = (folder.settings(), folder.0.display().to_string());
+        let db = load(&settings).unwrap();
+        let tries = |step: &str, task: Option<&str>| -> Vec<String> {
+            let table = view_within(&settings, &db, "tries", Some(&project), Some("6"), (Some(step), task)).unwrap();
+            table.rows.iter().map(|row| row[..4].join(" | ")).collect()
+        };
+        assert_eq!(
+            tries("a", Some("1")),
+            [
+                "agy | ✅ done | 0:00:11 | made it",
+                "codex | 🔁 did not pass | 0:00:04 | a test failed",
+                "local | ⚠ gave way | 0:00:05 | it went in circles"
+            ]
+        );
+        assert_eq!(tries("b", None), [" | 🔁 sent back | 0:00:10 | one is wrong"]);
     }
 
     #[test]

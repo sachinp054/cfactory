@@ -4,16 +4,40 @@
 //! the box does them one at a time.
 
 use crate::Halt;
-use crate::agents::{self, Config, Run};
+use crate::agents::{self, Config, Run, Tool};
 use crate::workflow::{self, Flow, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
+
+/// How often a tool at work is looked at.
+const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+/// What was seen of the one at work: when last, its last sign of life, the files and how much it had printed then,
+/// and its steps and repeats up to the last change of a file.
+struct Looked {
+    at: Instant,
+    life: Instant,
+    files: u64,
+    printed: u64,
+    before: (usize, usize),
+    asked: Option<Asked>,
+}
+
+/// The last time it was asked about, and whether anyone answered.
+#[derive(Clone, Copy)]
+struct Asked {
+    rounds: usize,
+    silent: bool,
+    answered: bool,
+}
 
 /// Where CFactory's own settings, prompts and records are, and who is giving the orders.
 #[derive(Clone)]
@@ -87,9 +111,11 @@ impl Settings {
         let text = fs::read_to_string(&self.config).map_err(|e| broken(e.to_string()))?;
         let mut config: Config = serde_json::from_str(&text).map_err(|e| broken(e.to_string()))?;
         // A program given by a relative path is one of CFactory's own, wherever the step runs.
-        for program in config.tools.iter_mut().filter_map(|t| t.command.first_mut()).filter(|p| p.contains('/')) {
+        let programs = config.tools.iter_mut().flat_map(|t| [t.command.first_mut(), t.before.first_mut()]).flatten();
+        for program in programs.filter(|p| p.contains('/')) {
             *program = self.home.join(&*program).display().to_string(); // joining keeps a full path as it is
         }
+        config.fence = self.home.join("config/fence.sb");
         Ok(config)
     }
 }
@@ -469,7 +495,7 @@ impl Order {
         let line = node.detail("command").unwrap_or_default();
         let log = self.new_log(&node.id);
         let timeout = self.settings.models()?.timeout_seconds;
-        let (code, output) = agents::execute(Run::Shell(line), &self.project, &log, &|| self.control() == "stop", timeout, "")?;
+        let (code, output) = agents::execute(Run::Shell(line), &self.project, &log, &|| self.stopped(), timeout, "")?;
         let mut outcome = if code == 0 { "pass" } else { "fail" }.to_string();
         if !allowed.is_empty() {
             let find = |word: &str| allowed.iter().find(|a| a.to_lowercase() == word);
@@ -543,9 +569,23 @@ impl Order {
         let log = self.new_log(&node.id);
         let mut config = self.settings.models()?;
         // A task is small: one that hangs is given up on much sooner than a whole step.
-        if node.details.contains_key("task") {
-            config.timeout_seconds = config.task_timeout_seconds;
-        }
+        config.timeout_seconds = agents::NO_LIMIT;
+        // Putting right what was sent back is implementation too, though it is no task of the list.
+        let implements =
+            node.details.contains_key("task") || workflow::reads(&self.flow, &node.id).iter().any(|f| workflow::stem(f) == TASKS);
+        let names = turns(&config, level, implements, node.detail("tried").unwrap_or_default(), &resting(&self.events()?));
+        config.order.insert(level.to_string(), names);
+        fs::remove_file(self.folder.join("verdict")).ok(); // said of an earlier call
+        let looked = RefCell::new(self.first_look());
+        let at_work = RefCell::new(String::new());
+        let begins = |tool: &Tool| {
+            if *at_work.borrow() == tool.name {
+                return None;
+            }
+            at_work.replace(tool.name.clone());
+            looked.replace(self.first_look());
+            self.emit("tool.started", json!({"step": node.id, "tool": tool.name})).err()
+        };
         let (reply, used) = agents::ask(
             &config,
             level,
@@ -553,11 +593,104 @@ impl Order {
             prompt,
             &self.project,
             &log,
-            &|| self.control() == "stop",
-            &mut |tool| self.emit("tool.exhausted", json!({"step": node.id, "tool": tool})),
+            &|tool| {
+                begins(tool)
+                    .or_else(|| self.stopped())
+                    .or_else(|| self.nowhere(&node.id, &tool.name, tool.output == "claude-stream", &log, &looked).unwrap_or_else(Some))
+            },
+            &mut |tool, reason| self.emit("tool.exhausted", json!({"step": node.id, "tool": tool, "reason": reason})),
         )?;
-        self.emit("tool.used", json!({"step": node.id, "tool": used.tool, "model": used.model}))?;
+        self.emit("tool.used", json!({"step": node.id, "tool": used.tool, "model": used.model, "fenced": used.fenced}))?;
         Ok(reply)
+    }
+
+    fn stopped(&self) -> Option<Halt> {
+        (self.control() == "stop").then_some(Halt::Stopped)
+    }
+
+    fn first_look(&self) -> Looked {
+        Looked { at: Instant::now(), life: Instant::now(), files: self.files_now(), printed: 0, before: (0, 0), asked: None }
+    }
+
+    /// What someone who looked at the tool at work wants: "switch" or "keep".
+    pub fn say_of_tool(&self, verdict: &str) -> Result<(), Halt> {
+        Ok(fs::write(self.folder.join("verdict"), verdict)?)
+    }
+
+    /// Why what is at work, a tool or a check, should make way, if it should. Going in circles is plain to see. Many
+    /// steps or a long silence may be honest work, so those are asked about and never end it while it shows signs of life.
+    fn nowhere(&self, step: &str, name: &str, steps_shown: bool, log: &Path, looked: &RefCell<Looked>) -> Result<Option<Halt>, Halt> {
+        let mut looked = looked.borrow_mut();
+        if looked.at.elapsed() < LOOK_EVERY {
+            return Ok(None);
+        }
+        looked.at = Instant::now();
+        let verdict = fs::read_to_string(self.folder.join("verdict")).unwrap_or_default();
+        fs::remove_file(self.folder.join("verdict")).ok();
+        let over = |why: String| Ok(Some(Halt::Failed(why)));
+        if verdict == "switch" {
+            return over("it was told to make way".into());
+        }
+        let progress = self.settings.models().map(|c| c.progress).unwrap_or_default();
+        let counted = if steps_shown { agents::getting_nowhere(&String::from_utf8_lossy(&fs::read(log)?)) } else { (0, 0) };
+        // Files also change by a command, which the steps do not show.
+        let files = self.files_now();
+        let size = |file: &Path| fs::metadata(file).map_or(0, |m| m.len());
+        let printed = size(log) + size(&PathBuf::from(format!("{}.did", log.display())));
+        if files != looked.files || counted.0 < looked.before.0 {
+            looked.before = if files != looked.files { counted } else { (0, 0) };
+            looked.asked = None;
+        }
+        if files != looked.files || printed != looked.printed {
+            looked.life = Instant::now();
+            looked.asked = looked.asked.filter(|asked| !asked.silent);
+        }
+        (looked.files, looked.printed) = (files, printed);
+        let steps = counted.0 - looked.before.0;
+        let repeats = counted.1.saturating_sub(looked.before.1);
+        if repeats >= progress.end_after_repeats {
+            return over(format!("it went in circles: {repeats} repeated steps since a file last changed"));
+        }
+        if let (Some(asked), "keep") = (&mut looked.asked, verdict.as_str()) {
+            asked.answered = true;
+            self.emit("tool.kept", json!({"step": step, "tool": name, "by": self.settings.by}))?;
+        }
+        let silent = looked.life.elapsed().as_secs();
+        let is_silent = silent >= progress.ask_after_silent_seconds;
+        let rounds =
+            if is_silent { (silent / progress.ask_after_silent_seconds.max(1)) as usize } else { steps / progress.ask_after_steps.max(1) };
+        let before = looked.asked.filter(|asked| asked.silent == is_silent);
+        if rounds > before.map_or(0, |asked| asked.rounds) {
+            let why = if is_silent {
+                format!("no sign of work for {} minutes", silent / 60)
+            } else {
+                format!("{steps} steps without changing a file")
+            };
+            if is_silent && before.is_some_and(|asked| !asked.answered) {
+                return over(format!("{why}, and nobody said to keep it"));
+            }
+            self.emit("tool.quiet", json!({"step": step, "tool": name, "reason": why}))?;
+            looked.asked = Some(Asked { rounds, silent: is_silent, answered: false });
+        }
+        Ok(None)
+    }
+
+    /// A mark that differs whenever a file of the project that git does not ignore has changed, or a commit was made.
+    fn files_now(&self) -> u64 {
+        let git = |words: &[&str]| {
+            let done = Command::new("git").arg("--no-optional-locks").args(words).current_dir(&self.project).stderr(Stdio::null()).output();
+            done.map(|d| d.stdout).unwrap_or_default()
+        };
+        let mut mark = DefaultHasher::new();
+        git(&["rev-parse", "HEAD"]).hash(&mut mark);
+        for entry in
+            git(&["status", "--porcelain", "-z", "-uall", "--", ".", ":(exclude).cfactory"]).split(|b| *b == 0).filter(|e| e.len() > 3)
+        {
+            entry.hash(&mut mark);
+            let file = self.project.join(String::from_utf8_lossy(&entry[3..]).as_ref());
+            fs::metadata(file).ok().and_then(|m| m.modified().ok()).hash(&mut mark);
+        }
+        mark.finish()
     }
 
     fn prompt(&self, node: &Node, allowed: &[String]) -> Result<String, Halt> {
@@ -664,7 +797,7 @@ impl Order {
             let taken = events[since..].iter().filter(|e| e["event"] == "step.done" && e["edge"] == edge.id.as_str()).count();
             let limit = edge.max_retries.unwrap_or(workflow::DEFAULT_RETRIES);
             if taken >= limit as usize {
-                return Err(Halt::Failed(format!("retry limit of {limit} reached")));
+                return Err(Halt::Failed(format!("retry limit of {limit} reached. {summary}").trim_end().to_string()));
             }
         }
         self.handover(node, outcome, summary)?;
@@ -751,13 +884,56 @@ pub fn list(said: &Value) -> Option<Vec<Task>> {
     (!list.is_empty() && list.iter().all(|t| !t.title.trim().is_empty() && !t.what.trim().is_empty())).then_some(list)
 }
 
-/// Two goes at the task's own level, then one by a stronger model.
-fn levels(level: &str) -> [&str; 3] {
+/// One go at the task's own level, then by stronger models. Each go is for a tool that has not had one,
+/// so a task fails only when Claude, Codex, Antigravity and the model on this Mac have all tried.
+fn levels(level: &str) -> [&str; 4] {
     let next = match level {
         "local" | "fast" => "standard",
         _ => "strong",
     };
-    [level, level, next]
+    [level, next, "strong", "strong"]
+}
+
+/// The tools that broke this many times in a row go last for this many calls, then get another chance.
+const STRIKES: u32 = 2;
+const REST: u32 = 10;
+
+fn resting(events: &[Value]) -> Vec<String> {
+    // For each tool: how often in a row it broke, and the calls that others have answered since.
+    let mut broke: HashMap<&str, (u32, u32)> = HashMap::new();
+    for event in events {
+        let tool = event["tool"].as_str().unwrap_or_default();
+        match event["event"].as_str() {
+            Some("order.resumed") => broke.clear(), // someone may have put it right
+            Some("tool.exhausted") => {
+                let (times, since) = broke.entry(tool).or_default();
+                (*times, *since) = (*times + 1, 0);
+            }
+            Some("tool.used") => {
+                broke.remove(tool);
+                broke.values_mut().for_each(|(_, since)| *since += 1);
+            }
+            _ => {}
+        }
+    }
+    broke.into_iter().filter(|(_, (times, since))| *times >= STRIKES && *since < REST).map(|(tool, _)| tool.to_string()).collect()
+}
+
+/// What `order` in models.json calls the tools for implementation, whatever the level.
+const IMPLEMENTATION: &str = "implementation";
+
+/// The tools for a call, in their order: those that had their go at the task are left out while others remain.
+fn turns(config: &agents::Config, level: &str, implements: bool, tried: &str, resting: &[String]) -> Vec<String> {
+    let listed = config.order.get(IMPLEMENTATION).filter(|_| implements).or_else(|| config.order.get(level));
+    let mut names = listed.cloned().unwrap_or_else(|| config.tools.iter().map(|t| t.name.clone()).collect());
+    let had = |name: &String| tried.split_whitespace().any(|t| t == name);
+    if !names.iter().all(had) {
+        names.retain(|name| !had(name));
+    }
+    // The model on this Mac is not put last for getting stuck: each task is a new one.
+    let here = |name: &String| config.tools.iter().any(|t| &t.name == name && t.on_this_mac);
+    names.sort_by_key(|name| resting.contains(name) && !here(name)); // keeps the order otherwise
+    names
 }
 
 /// Whether a check is one of the commands agents may run. It is run without a shell.
@@ -825,18 +1001,26 @@ impl Order {
             self.emit("task.failed", about(json!({"reason": why})))?;
             return Err(Halt::Failed(format!("task {n} \"{}\": {why}", task.title)));
         }
-        let mut why = String::new();
+        let (mut why, mut tried) = (String::new(), String::new());
         for level in levels(&task.level) {
             let mut at = node.clone();
             at.details.insert("level".into(), level.into());
             at.details.insert("task".into(), n.into());
+            at.details.insert("tried".into(), tried.clone().into());
             let prompt = self.task_prompt(tasks, n, &why)?;
             let reply = agent(self, &at, &prompt);
             let events = self.events()?;
-            let used = events.iter().rev().take_while(|e| e["event"] != "task.started").find(|e| e["event"] == "tool.used");
+            let this_go = || events.iter().rev().take_while(|e| e["event"] != "task.started" && e["event"] != "task.retry");
+            let used = this_go().find(|e| e["event"] == "tool.used");
             let (tool, model) = used.map_or((Value::Null, Value::Null), |u| (u["tool"].clone(), u["model"].clone()));
+            // One that broke or got nowhere has had its go as well: a stronger model comes before it again.
+            for had in this_go().filter(|e| e["event"] == "tool.used" || e["event"] == "tool.exhausted") {
+                tried = format!("{tried} {}", had["tool"].as_str().unwrap_or_default());
+            }
             why = match reply {
                 Err(Halt::Failed(reason)) => reason,
+                // Others have had a go, so this is one more that did not work, not a reason to wait.
+                Err(Halt::OutOfCredit) if !tried.trim().is_empty() => std::mem::take(&mut why),
                 Err(halt) => return Err(halt),
                 Ok(reply) => match agents::answer(&reply, &["done".into(), "failed".into()]) {
                     None => format!("the reply did not end with the JSON line. It ended: {}", agents::tail(reply.trim(), 600)),
@@ -871,8 +1055,16 @@ impl Order {
         }
         let words: Vec<String> = task.check.split_whitespace().map(String::from).collect();
         let log = self.new_log(&node.id);
-        let timeout = self.settings().models()?.task_timeout_seconds;
-        let (code, output) = agents::execute(Run::Args(&words), &self.project, &log, &|| self.control() == "stop", timeout, "")?;
+        let config = self.settings().models()?;
+        // The same fence the tools work in, so that both see the same result.
+        let words = agents::fenced(&config, None, &words, &self.project, &log).unwrap_or(words);
+        fs::remove_file(self.folder.join("verdict")).ok();
+        let looked = RefCell::new(self.first_look());
+        let stop = || self.stopped().or_else(|| self.nowhere(&node.id, "the check", false, &log, &looked).unwrap_or_else(Some));
+        let (code, output) = match agents::execute(Run::Args(&words), &self.project, &log, &stop, agents::NO_LIMIT, "") {
+            Err(Halt::Failed(why)) => return Ok(Err(format!("the check did not end: {why}"))),
+            done => done?,
+        };
         Ok(if code == 0 { Ok(true) } else { Err(agents::tail(&output, 1500).to_string()) })
     }
 
@@ -1332,13 +1524,31 @@ mod tasks_tests {
     }
 
     #[test]
+    fn implementation_always_begins_with_the_model_on_this_mac() {
+        let tool = |name: &str| json!({"name": name, "command": [name], "modelFlag": "-m", "exhausted": "x"});
+        let mut local = tool("local");
+        local["onThisMac"] = json!(true);
+        let config: agents::Config = serde_json::from_value(json!({
+            "timeoutSeconds": 1,
+            "order": {"implementation": ["local", "codex", "agy"], "standard": ["codex", "agy", "local"]},
+            "tools": [tool("codex"), tool("agy"), local]
+        }))
+        .unwrap();
+        let resting = ["local".to_string(), "codex".to_string()];
+        assert_eq!(turns(&config, "standard", true, "", &[]), ["local", "codex", "agy"]);
+        assert_eq!(turns(&config, "standard", true, "", &resting), ["local", "agy", "codex"], "being stuck before does not bench it");
+        assert_eq!(turns(&config, "standard", true, "local", &[]), ["codex", "agy"], "the next takes over a task it was stuck on");
+        assert_eq!(turns(&config, "standard", false, "", &[]), ["codex", "agy", "local"], "planning and review keep their own");
+    }
+
+    #[test]
     fn tasks_are_done_one_at_a_time_at_their_level_and_a_resume_skips_the_done_ones() {
         let folder = Scratch::new();
         let order = order(&folder);
         let mut asked = vec![];
-        // The second task fails all three goes; the list reply comes first without a list.
+        // The second task fails all four goes; the list reply comes first without a list.
         let mut replies = vec![done("no list"), planned(), done("made one")];
-        replies.extend((0..3).map(|_| Err(Halt::Failed("broke".into()))));
+        replies.extend((0..4).map(|_| Err(Halt::Failed("broke".into()))));
         replies.reverse();
         let state = order.drive(&mut |_, node, prompt| {
             asked.push((node.id.clone(), node.detail("level").unwrap_or("-").to_string(), prompt.to_string()));
@@ -1346,7 +1556,7 @@ mod tasks_tests {
         });
         assert_eq!(state.unwrap(), "failed");
         let levels: Vec<&str> = asked[2..].iter().map(|a| a.1.as_str()).collect();
-        assert_eq!(levels, ["local", "standard", "standard", "strong"]);
+        assert_eq!(levels, ["local", "standard", "strong", "strong", "strong"]);
         assert!(asked[2].2.contains("make one") && !asked[2].2.contains("make two"));
         assert!(asked[3].2.contains("- one: made one"), "a task is told what was done before it");
 
@@ -1359,6 +1569,148 @@ mod tasks_tests {
         });
         assert_eq!(state.unwrap(), "completed");
         assert!(again[0].contains("make two") && again[0].contains("try harder"));
+    }
+
+    #[test]
+    fn a_task_fails_only_after_every_tool_has_had_a_go() {
+        let folder = Scratch::new();
+        let order = order(&folder);
+        // They answer and say that they could not do it, except the last, which has no credit.
+        let gives_up = r#"cat >/dev/null; echo '{"outcome": "failed", "summary": "too hard"}'"#;
+        folder.config(&[
+            folder.tool("a", gives_up),
+            folder.tool("b", gives_up),
+            folder.tool("c", gives_up),
+            folder.tool("d", "echo usage limit; exit 1"),
+        ]);
+        let mut planned = vec![planned(), done("no list")];
+        let state = order.drive(&mut |order, node, prompt| match planned.pop() {
+            Some(reply) => reply,
+            None => Order::use_tools(order, node, prompt),
+        });
+        assert_eq!(state.unwrap(), "failed");
+        let events = order.events().unwrap();
+        let tools = |kind: &str| -> Vec<String> {
+            let of_kind = events.iter().filter(|e| e["event"] == kind);
+            of_kind.map(|e| e["tool"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        assert_eq!((tools("tool.used"), tools("tool.exhausted")), (vec!["a".into(), "b".into(), "c".into()], vec!["d".to_string()]));
+        let failed = events.iter().find(|e| e["event"] == "task.failed").unwrap();
+        assert_eq!(failed["reason"], "too hard", "the real reason is kept");
+    }
+
+    #[test]
+    fn a_tool_that_broke_on_a_task_has_had_its_go() {
+        let folder = Scratch::new();
+        let order = order(&folder);
+        let gives_up = r#"cat >/dev/null; echo '{"outcome": "failed", "summary": "too hard"}'"#;
+        folder.config(&[folder.tool("a", "exit 1"), folder.tool("b", gives_up), folder.tool("c", gives_up)]);
+        let mut planned = vec![planned(), done("no list")];
+        let state = order.drive(&mut |order, node, prompt| match planned.pop() {
+            Some(reply) => reply,
+            None => Order::use_tools(order, node, prompt),
+        });
+        assert_eq!(state.unwrap(), "failed");
+        let events = order.events().unwrap();
+        let first = events.iter().skip_while(|e| e["event"] != "task.started").take_while(|e| e["event"] != "task.failed");
+        let asked: Vec<&str> =
+            first.filter(|e| e["event"] == "tool.used" || e["event"] == "tool.exhausted").filter_map(|e| e["tool"].as_str()).collect();
+        assert_eq!(asked[..3], ["a", "b", "c"], "not a again before c");
+    }
+
+    /// What becomes of a first tool that is this script, with a second one behind it.
+    fn judged(script: &str, progress: Value) -> Vec<String> {
+        let folder = Scratch::new();
+        let order = folder.order(&[json!({"id": "a", "title": "a"})], &[]).unwrap();
+        for words in [vec!["init", "-q"], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a"]] {
+            assert!(Command::new("git").args(words).current_dir(&folder.0).status().unwrap().success());
+        }
+        let reply = r#"echo '{"outcome": "done", "summary": "ok"}'"#;
+        let mut first = folder.tool("first", &format!("{script}\n{reply}"));
+        if script.contains("assistant") {
+            first["output"] = "claude-stream".into();
+        }
+        let config = json!({"timeoutSeconds": 1, "progress": progress, "tools": [first, folder.tool("next", reply)]});
+        fs::write(folder.0.join("models.json"), config.to_string()).unwrap();
+        assert_eq!(order.drive(&mut Order::use_tools).unwrap(), "completed");
+        let events = order.events().unwrap();
+        let told = events.iter().filter(|e| ["tool.quiet", "tool.exhausted", "tool.used"].contains(&e["event"].as_str().unwrap()));
+        told.map(|e| format!("{} {}", e["tool"].as_str().unwrap(), e["reason"].as_str().unwrap_or("done"))).collect()
+    }
+
+    #[test]
+    fn only_circles_and_a_dead_tool_end_a_turn_never_the_clock() {
+        // Longer than every limit in the settings, silent, but changing files all the while.
+        let works = "for n in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $n > made; sleep 0.25; done";
+        assert_eq!(judged(works, json!({"askAfterSilentSeconds": 2})), ["first done"]);
+        let step =
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a"}}]}});
+        let circles = judged(&format!("for n in 1 2 3 4 5; do echo '{step}'; done; sleep 20"), json!({"endAfterRepeats": 4}));
+        assert_eq!(circles, ["first first: it went in circles: 4 repeated steps since a file last changed", "next done"]);
+        let dead = judged("sleep 20", json!({"askAfterSilentSeconds": 1}));
+        assert_eq!(dead.len(), 3, "asked about first: {dead:?}");
+        assert!(dead[1].ends_with("nobody said to keep it") && dead[2] == "next done", "{dead:?}");
+    }
+
+    /// A tool that takes three steps and waits, then three more, and then answers; and what someone said after the alarm.
+    fn watched(verdict: Option<&str>) -> Vec<Value> {
+        let folder = Scratch::new();
+        let order = folder.order(&[json!({"id": "a", "title": "a"})], &[]).unwrap();
+        let step = |n: u32| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": n}}]}});
+        let some = |from: u32| (from..from + 3).map(|n| format!("echo '{}'; ", step(n))).collect::<String>();
+        let reply = json!({"type": "result", "is_error": false, "result": r#"{"outcome": "done", "summary": "ok"}"#});
+        let mut slow = folder.tool("slow", &format!("{}sleep 2; {}sleep 2; echo '{reply}'", some(0), some(3)));
+        slow["output"] = "claude-stream".into();
+        let next = folder.tool("next", r#"echo '{"outcome": "done", "summary": "ok"}'"#);
+        let config = json!({"timeoutSeconds": 20, "progress": {"askAfterSteps": 3}, "tools": [slow, next]});
+        fs::write(folder.0.join("models.json"), config.to_string()).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (begun, mut told) = (Instant::now(), 0);
+                while begun.elapsed() < Duration::from_secs(4) {
+                    let alarms = order.events().unwrap().iter().filter(|e| e["event"] == "tool.quiet").count();
+                    if let Some(verdict) = verdict.filter(|_| alarms > told) {
+                        order.say_of_tool(verdict).unwrap();
+                        told = alarms;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            });
+            assert_eq!(order.drive(&mut Order::use_tools).unwrap(), "completed");
+        });
+        order
+            .events()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["event"].as_str().unwrap().starts_with("tool.") && e["event"] != "tool.started")
+            .collect()
+    }
+
+    #[test]
+    fn a_tool_that_gets_nowhere_is_asked_about_and_makes_way_unless_it_is_kept() {
+        let kinds = |events: &[Value]| events.iter().map(|e| e["event"].as_str().unwrap()[5..].to_string()).collect::<Vec<_>>().join(" ");
+        let switched = watched(Some("switch"));
+        assert_eq!(kinds(&switched), "quiet exhausted used");
+        assert_eq!((&switched[1]["reason"], &switched[2]["tool"]), (&json!("slow: it was told to make way"), &json!("next")));
+        let kept = watched(Some("keep"));
+        assert_eq!(kinds(&kept), "quiet kept quiet kept used");
+        assert_eq!(kept[4]["tool"], "slow", "it was left to finish");
+        let unanswered = watched(None);
+        assert_eq!(kinds(&unanswered), "quiet quiet used", "steps are signs of life: without an answer it works on");
+    }
+
+    #[test]
+    fn a_tool_that_keeps_breaking_goes_last_for_a_while() {
+        let broke = || json!({"event": "tool.exhausted", "tool": "slow"});
+        let used = |tool: &str| json!({"event": "tool.used", "tool": tool});
+        assert!(resting(&[broke(), used("slow"), broke()]).is_empty(), "only when it broke twice in a row");
+        let mut events = vec![broke(), used("other"), broke()];
+        assert_eq!(resting(&events), ["slow"]);
+        assert!(resting(&[events.clone(), vec![json!({"event": "order.resumed"})]].concat()).is_empty());
+        events.extend((0..REST).map(|_| used("other")));
+        assert!(resting(&events).is_empty(), "it gets another chance");
+        events.push(broke());
+        assert_eq!(resting(&events), ["slow"], "and one more failure is enough to rest it again");
     }
 
     #[test]

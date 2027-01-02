@@ -107,22 +107,38 @@ commit_asked() {
     echo "$files" | git -c core.hooksPath=/dev/null commit -q -m "$message" --pathspec-from-file=-
 }
 
-# Codex, with only its reply passed on: what it logs on the way repeats the prompt, whose example
+# Inside the factory's fence (CFACTORY_FENCED) a tool commits for itself and needs no sandbox of its own, which could not
+# start there. The rest is for when no fence can be put up.
+
+# Codex without the fence: in its workspace-write sandbox, where a reviewer of its own decides what may run outside it
+# (--approve-for-me sets both), and with only its reply passed on: what it logs on the way repeats the prompt, whose example
 # reply must never be read as the real one. What it did goes beside the step's log, for you to read.
 # It may not write in .git, where a hook it planted would run outside its sandbox. A step asks for
 # its commit in a file instead, and the commit is made here, with hooks off.
+ask=.cfactory/commit
+how_to_commit() {
+  printf '\nYou cannot write in .git. To commit, write the file %s: the message on the first line, then one changed file a line. It is committed when you finish.\n' "$ask"
+}
+
+# A sandbox blocks local ports and browsers, so tests that need them fail there whatever the work is like.
+# The factory runs a task's own check itself, outside any sandbox, and that decides.
+when_blocked() {
+  printf '\nYour commands run in a sandbox. It blocks local ports and browsers, often with EPERM or "operation not permitted". %s\n' "$1"
+  printf 'A command that stays blocked says nothing about the work, so it is no reason to answer "failed" or to call the work faulty. Finish and check everything else, then name it in your summary as "blocked by the sandbox: COMMAND". Never say that it passed.\n'
+}
+
 ai_codex() {
-  ask=.cfactory/commit
-  rm -f "$ask"
+  [ -n "${CFACTORY_FENCED:-}" ] || { set -- --approve-for-me "$@"; rm -f "$ask"; }
   log=$(mktemp) && said=$(mktemp) || exit 1
   trap 'rm -f "$log" "$said"' EXIT
   did=${CFACTORY_LOG:+$CFACTORY_LOG.did}
   {
     cat
-    printf '\nYou cannot write in .git. To commit, write the file %s: the message on the first line, then one changed file a line. It is committed when you finish.\n' "$ask"
-  } | codex exec --json -o "$said" --sandbox workspace-write --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
+    [ -n "${CFACTORY_FENCED:-}" ] || how_to_commit
+    [ -n "${CFACTORY_FENCED:-}" ] || when_blocked 'When that stops a test, build or check you need, run the same command again at once and ask for it to run outside the sandbox: such requests are reviewed and usually allowed. Ask for nothing else that way.'
+  } | codex exec --json -o "$said" --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
   code=$?
-  if [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
+  if [ -z "${CFACTORY_FENCED:-}" ] && [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
     echo "the commit asked for could not be made" >"$log"
     code=3
   fi
@@ -136,47 +152,78 @@ ai_codex() {
   exit "$code"
 }
 
-# Antigravity takes its prompt as part of a flag, not on stdin. It can edit and search, but refuses
-# shell commands when nobody can approve them; that is reported as a failure, so the next tool takes over.
+# Antigravity takes its prompt as part of a flag, not on stdin. One command that nobody can approve ends
+# its whole turn, so it may run any, but like Codex only in its sandbox: no network, and no writing in .git
+# or outside the project. What is denied is refused to it in words, and it carries on.
+agy_settings='{"permissions":{"allow":["command(*)"],"deny":["unsandboxed(*)","command(git push)","command(git push *)"]}}'
 ai_agy() {
-  prompt=$(cat)
-  out=$(agy "$@" --mode=accept-edits --print-timeout=0 -p="$prompt" 2>&1)
+  if [ -n "${CFACTORY_FENCED:-}" ]; then
+    prompt=$(cat)
+  else
+    rm -f "$ask"
+    prompt=$(cat; how_to_commit; when_blocked 'You cannot run anything outside it.')
+    set -- "$@" --sandbox
+  fi
+  out=$(agy "$@" --settings "$agy_settings" --mode=accept-edits --print-timeout=0 -p="$prompt" 2>&1)
   code=$?
+  case $out in *"agy: no output produced"*) code=3 ;; esac
+  if [ -z "${CFACTORY_FENCED:-}" ] && [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
+    out="the commit asked for could not be made"
+    code=3
+  fi
   printf '%s\n' "$out"
-  case $out in *"agy: no output produced"*) exit 3 ;; esac
   exit "$code"
 }
 
-# Claude Code on a model in LM Studio: loaded for the step, and unloaded after it.
-ai_local() {
-  model=${CFACTORY_LOCAL_MODEL:-qwen/qwen4-35b-a3b}
+# Claude Code on a model in LM Studio, left loaded for ten idle minutes: loading it takes longer than many replies.
+local_model=${CFACTORY_LOCAL_MODEL:-qwen/qwen4-35b-a3b}
+# It is loaded before the fence goes up (models.json, before), as the fence keeps LM Studio's own files out of reach.
+ai_load() {
   # A video or picture being made needs the memory this model would take.
   pgrep -f 'ltx-2-mlx generate|mflux-generate' >/dev/null && { echo "the memory is taken by a render"; exit 3; }
   lms server start --port 1234 >/dev/null 2>&1
-  loaded=
-  # A model you had loaded yourself is used and left as it was.
-  if ! lms ps 2>/dev/null | grep -qF "$model"; then
-    # The time to live unloads it even if this step is killed before it can.
-    lms load "$model" --context-length 65536 --ttl 600 -y >/dev/null 2>&1 || { echo "LM Studio could not load $model"; exit 3; }
-    loaded=yes
-  fi
+  # A model you had loaded yourself is used as it is.
+  [ -n "$(local_loaded '.contextLength')" ] ||
+    lms load "$local_model" --context-length 131072 --ttl 600 -y >/dev/null 2>&1 || { echo "LM Studio could not load $local_model"; exit 3; }
+}
+ai_local() {
+  room=$(curl -s -m 20 http://localhost:1234/api/v0/models | jq -r --arg model "$local_model" \
+    'first(.data[] | select(.id == $model) | .loaded_context_length) // empty')
+  [ -n "$room" ] || { echo "$local_model is not loaded"; exit 3; }
   said=$(mktemp) || exit 1
-  trap 'rm -f "$said"; [ -n "$loaded" ] && lms unload "$model" >/dev/null 2>&1' EXIT
+  trap 'rm -f "$said"' EXIT
   trap 'exit 130' INT TERM HUP
+  # Claude Code takes an unknown model to have room for a million tokens: told the truth, it sums up in time
+  # instead of sending what does not fit, again and again. Few tools, as each one is read before every task.
   # Passed on line by line, so that a step cut short still shows how far it got; $said holds the exit code.
   # Claude Code puts a price on any model; this one is free, and /quality should say so.
   {
     ANTHROPIC_BASE_URL=http://localhost:1234 ANTHROPIC_AUTH_TOKEN=lmstudio CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
-      ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
-      claude -p --permission-mode acceptEdits --output-format stream-json --verbose --model "$model" "$@" 2>&1
+      ANTHROPIC_DEFAULT_HAIKU_MODEL="$local_model" ANTHROPIC_DEFAULT_SONNET_MODEL="$local_model" ANTHROPIC_DEFAULT_OPUS_MODEL="$local_model" \
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS="$room" CLAUDE_CODE_AUTO_COMPACT_WINDOW="$room" CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 CLAUDE_CODE_MAX_RETRIES=2 \
+      claude -p --permission-mode acceptEdits --output-format stream-json --verbose --model "$local_model" \
+      --tools Bash,Read,Edit,Write,Glob,Grep --strict-mcp-config --disable-slash-commands "$@" 2>&1
     echo $? >"$said"
   } | sed -l 's/"total_cost_usd":[0-9.eE+-]*/"total_cost_usd":0/'
   exit "$(cat "$said")"
 }
 
+# local_loaded FILTER: what LM Studio says about the local model, or nothing when it is not loaded.
+local_loaded() {
+  lms ps --json 2>/dev/null | jq -r --arg model "$local_model" "first(.[] | select(.modelKey == \$model) | $1) // empty" 2>/dev/null
+}
+
+# A render needs the memory of a model ai_local left loaded. One you loaded yourself has no time limit, and stays.
+make_room() {
+  idle=$(local_loaded 'select(.status == "idle" and .ttlMs != null) | .identifier')
+  [ -z "$idle" ] || lms unload "$idle" >/dev/null 2>&1
+}
+
 # The same without thinking it over first, for small tasks: most of their time went on that.
 ai_local_quick() {
   export MAX_THINKING_TOKENS=0
+  # LM Studio does not act on that, and goes by the effort Claude Code sends: this is the switch it obeys.
+  export CLAUDE_CODE_EXTRA_BODY='{"reasoning_effort":"off"}'
   ai_local "$@"
 }
 
@@ -185,6 +232,7 @@ ai_local_quick() {
 # tools/image: PROMPT, OUT, and if you like WIDTH, HEIGHT, SEED. $TOOL is its folder.
 # REF, a list of pictures without spaces in their paths, draws the same people as in them.
 tool_image() {
+  make_room
   # Drawn elsewhere and moved into place: the program never overwrites, it saves beside under another name.
   t=$(mktemp -d) || return 1
   if [ -n "${REF:-}" ]; then
@@ -204,6 +252,7 @@ tool_image() {
 # tools/video: PROMPT, OUT, and if you like WIDTH, HEIGHT, FRAMES, SEED.
 # IMAGE is the picture to start from; AUDIO is speech the picture is made to fit.
 tool_video() {
+  make_room
   mode=generate
   [ -z "${AUDIO:-}" ] || mode=a2v
   HF_HUB_OFFLINE=1 caffeinate -i "$TOOL/ltx-2-mlx/.venv/bin/ltx-2-mlx" "$mode" --distilled --model "$TOOL/model" --prompt="$PROMPT" \
@@ -242,7 +291,7 @@ what=$1
 shift
 case "$what" in
   canvas | checkpoint | delete | autopilot) "cmd_$what" "$@" ;;
-  codex | agy | local | local_quick) "ai_$what" "$@" ;;
+  codex | agy | load | local | local_quick) "ai_$what" "$@" ;;
   image | video | voice | transcribe) "tool_$what" ;;
   *) echo "cfactory: commands.sh has no $what"; exit 2 ;;
 esac
