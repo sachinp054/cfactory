@@ -11,6 +11,9 @@ The factory never waits. Work goes on with whichever AI tool is left, even if th
 Mac. Never hold, delay or pause an order until a tool has credit again, for a better model, or for a better
 time of day. Only the owner's own pause or stop, or an approval they drew, holds an order.
 
+Implementation always begins with the model on this Mac, for every task: it is fast and costs nothing. Give a
+task to the next tool only when that model goes in circles or gets nowhere, never because the task looks hard.
+
 ## Start
 
 1. Run `cfactory /help`, then `cfactory /orders`, and deal with every order that is not delivered or stopped.

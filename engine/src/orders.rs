@@ -559,13 +559,10 @@ impl Order {
         } else {
             config.step_timeout_seconds.unwrap_or(config.timeout_seconds)
         };
-        let mut names = config.order.get(level).cloned().unwrap_or_else(|| config.tools.iter().map(|t| t.name.clone()).collect());
-        let tried: Vec<&str> = node.detail("tried").unwrap_or_default().split_whitespace().collect();
-        if names.iter().any(|name| !tried.contains(&name.as_str())) {
-            names.retain(|name| !tried.contains(&name.as_str()));
-        }
-        let resting = resting(&self.events()?);
-        names.sort_by_key(|name| resting.contains(name)); // keeps the order otherwise
+        // Putting right what was sent back is implementation too, though it is no task of the list.
+        let implements =
+            node.details.contains_key("task") || workflow::reads(&self.flow, &node.id).iter().any(|f| workflow::stem(f) == TASKS);
+        let names = turns(&config, level, implements, node.detail("tried").unwrap_or_default(), &resting(&self.events()?));
         config.order.insert(level.to_string(), names);
         fs::remove_file(self.folder.join("verdict")).ok(); // said of an earlier call
         let looked = Cell::new(Looked { at: Instant::now(), asked: None });
@@ -866,6 +863,23 @@ fn resting(events: &[Value]) -> Vec<String> {
         }
     }
     broke.into_iter().filter(|(_, (times, since))| *times >= STRIKES && *since < REST).map(|(tool, _)| tool.to_string()).collect()
+}
+
+/// What `order` in models.json calls the tools for implementation, whatever the level.
+const IMPLEMENTATION: &str = "implementation";
+
+/// The tools for a call, in their order: those that had their go at the task are left out while others remain.
+fn turns(config: &agents::Config, level: &str, implements: bool, tried: &str, resting: &[String]) -> Vec<String> {
+    let listed = config.order.get(IMPLEMENTATION).filter(|_| implements).or_else(|| config.order.get(level));
+    let mut names = listed.cloned().unwrap_or_else(|| config.tools.iter().map(|t| t.name.clone()).collect());
+    let had = |name: &String| tried.split_whitespace().any(|t| t == name);
+    if !names.iter().all(had) {
+        names.retain(|name| !had(name));
+    }
+    // One judged by its progress is not put last for getting stuck: each task is a new one.
+    let judged = |name: &String| config.tools.iter().any(|t| &t.name == name && t.progress.is_some());
+    names.sort_by_key(|name| resting.contains(name) && !judged(name)); // keeps the order otherwise
+    names
 }
 
 /// Whether a check is one of the commands agents may run. It is run without a shell.
@@ -1445,6 +1459,24 @@ mod tasks_tests {
     fn planned() -> Result<String, Halt> {
         let tasks = json!([{"title": "one", "do": "make one"}, {"title": "two", "do": "make two", "level": "standard"}]);
         Ok(json!({"outcome": "done", "summary": "planned", "tasks": tasks}).to_string())
+    }
+
+    #[test]
+    fn implementation_always_begins_with_the_model_on_this_mac() {
+        let tool = |name: &str| json!({"name": name, "command": [name], "modelFlag": "-m", "exhausted": "x"});
+        let mut local = tool("local");
+        local["progress"] = json!({"askAfterSteps": 1, "endAfterRepeats": 1, "endAfterSilentSeconds": 1});
+        let config: agents::Config = serde_json::from_value(json!({
+            "timeoutSeconds": 1,
+            "order": {"implementation": ["local", "codex", "agy"], "standard": ["codex", "agy", "local"]},
+            "tools": [tool("codex"), tool("agy"), local]
+        }))
+        .unwrap();
+        let resting = ["local".to_string(), "codex".to_string()];
+        assert_eq!(turns(&config, "standard", true, "", &[]), ["local", "codex", "agy"]);
+        assert_eq!(turns(&config, "standard", true, "", &resting), ["local", "agy", "codex"], "being stuck before does not bench it");
+        assert_eq!(turns(&config, "standard", true, "local", &[]), ["codex", "agy"], "the next takes over a task it was stuck on");
+        assert_eq!(turns(&config, "standard", false, "", &[]), ["codex", "agy", "local"], "planning and review keep their own");
     }
 
     #[test]

@@ -3,6 +3,7 @@
   "stepTimeoutSeconds": 1800,
   "taskTimeoutSeconds": 600,
   "order": {
+    "implementation": ["local-quick", "codex", "agy", "claude", "local"],
     "local": ["local-quick", "codex", "agy", "claude"],
     "fast": ["codex", "agy", "claude", "local"],
     "standard": ["codex", "agy", "claude", "local"],
