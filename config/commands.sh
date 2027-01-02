@@ -158,36 +158,52 @@ ai_agy() {
   exit "$code"
 }
 
-# Claude Code on a model in LM Studio: loaded for the step, and unloaded after it.
+# Claude Code on a model in LM Studio, left loaded for ten idle minutes: loading it takes longer than many replies.
+local_model=${CFACTORY_LOCAL_MODEL:-qwen/qwen4-35b-a3b}
 ai_local() {
-  model=${CFACTORY_LOCAL_MODEL:-qwen/qwen4-35b-a3b}
   # A video or picture being made needs the memory this model would take.
   pgrep -f 'ltx-2-mlx generate|mflux-generate' >/dev/null && { echo "the memory is taken by a render"; exit 3; }
   lms server start --port 1234 >/dev/null 2>&1
-  loaded=
-  # A model you had loaded yourself is used and left as it was.
-  if ! lms ps 2>/dev/null | grep -qF "$model"; then
-    # The time to live unloads it even if this step is killed before it can.
-    lms load "$model" --context-length 65536 --ttl 600 -y >/dev/null 2>&1 || { echo "LM Studio could not load $model"; exit 3; }
-    loaded=yes
+  # A model you had loaded yourself is used as it is.
+  room=$(local_loaded '.contextLength')
+  if [ -z "$room" ]; then
+    room=131072
+    lms load "$local_model" --context-length "$room" --ttl 600 -y >/dev/null 2>&1 || { echo "LM Studio could not load $local_model"; exit 3; }
   fi
   said=$(mktemp) || exit 1
-  trap 'rm -f "$said"; [ -n "$loaded" ] && lms unload "$model" >/dev/null 2>&1' EXIT
+  trap 'rm -f "$said"' EXIT
   trap 'exit 130' INT TERM HUP
+  # Claude Code takes an unknown model to have room for a million tokens: told the truth, it sums up in time
+  # instead of sending what does not fit, again and again. Few tools, as each one is read before every task.
   # Passed on line by line, so that a step cut short still shows how far it got; $said holds the exit code.
   # Claude Code puts a price on any model; this one is free, and /quality should say so.
   {
     ANTHROPIC_BASE_URL=http://localhost:1234 ANTHROPIC_AUTH_TOKEN=lmstudio CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
-      ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
-      claude -p --permission-mode acceptEdits --output-format stream-json --verbose --model "$model" "$@" 2>&1
+      ANTHROPIC_DEFAULT_HAIKU_MODEL="$local_model" ANTHROPIC_DEFAULT_SONNET_MODEL="$local_model" ANTHROPIC_DEFAULT_OPUS_MODEL="$local_model" \
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS="$room" CLAUDE_CODE_AUTO_COMPACT_WINDOW="$room" CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 CLAUDE_CODE_MAX_RETRIES=2 \
+      claude -p --permission-mode acceptEdits --output-format stream-json --verbose --model "$local_model" \
+      --tools Bash,Read,Edit,Write,Glob,Grep --strict-mcp-config --disable-slash-commands "$@" 2>&1
     echo $? >"$said"
   } | sed -l 's/"total_cost_usd":[0-9.eE+-]*/"total_cost_usd":0/'
   exit "$(cat "$said")"
 }
 
+# local_loaded FILTER: what LM Studio says about the local model, or nothing when it is not loaded.
+local_loaded() {
+  lms ps --json 2>/dev/null | jq -r --arg model "$local_model" "first(.[] | select(.modelKey == \$model) | $1) // empty" 2>/dev/null
+}
+
+# A render needs the memory of a model ai_local left loaded. One you loaded yourself has no time limit, and stays.
+make_room() {
+  idle=$(local_loaded 'select(.status == "idle" and .ttlMs != null) | .identifier')
+  [ -z "$idle" ] || lms unload "$idle" >/dev/null 2>&1
+}
+
 # The same without thinking it over first, for small tasks: most of their time went on that.
 ai_local_quick() {
   export MAX_THINKING_TOKENS=0
+  # LM Studio does not act on that, and goes by the effort Claude Code sends: this is the switch it obeys.
+  export CLAUDE_CODE_EXTRA_BODY='{"reasoning_effort":"off"}'
   ai_local "$@"
 }
 
@@ -196,6 +212,7 @@ ai_local_quick() {
 # tools/image: PROMPT, OUT, and if you like WIDTH, HEIGHT, SEED. $TOOL is its folder.
 # REF, a list of pictures without spaces in their paths, draws the same people as in them.
 tool_image() {
+  make_room
   # Drawn elsewhere and moved into place: the program never overwrites, it saves beside under another name.
   t=$(mktemp -d) || return 1
   if [ -n "${REF:-}" ]; then
@@ -215,6 +232,7 @@ tool_image() {
 # tools/video: PROMPT, OUT, and if you like WIDTH, HEIGHT, FRAMES, SEED.
 # IMAGE is the picture to start from; AUDIO is speech the picture is made to fit.
 tool_video() {
+  make_room
   mode=generate
   [ -z "${AUDIO:-}" ] || mode=a2v
   HF_HUB_OFFLINE=1 caffeinate -i "$TOOL/ltx-2-mlx/.venv/bin/ltx-2-mlx" "$mode" --distilled --model "$TOOL/model" --prompt="$PROMPT" \
