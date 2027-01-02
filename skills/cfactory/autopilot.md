@@ -5,6 +5,12 @@ what is the owner's to decide. CFactory's records are in `$CFACTORY_DATA`, or `~
 `projects` (the project folders) and `allow.json`. Your `lessons.md`, for all workflows, is in
 `workflows/` in CFactory's own repo, two folders up from the real folder of this file (follow the link).
 
+## The owner's hard rule
+
+The factory never waits. Work goes on with whichever AI tool is left, even if that is only the model on this
+Mac. Never hold, delay or pause an order until a tool has credit again, for a better model, or for a better
+time of day. Only the owner's own pause or stop, or an approval they drew, holds an order.
+
 ## Start
 
 1. Run `cfactory /help`, then `cfactory /orders`, and deal with every order that is not delivered or stopped.
@@ -14,7 +20,9 @@ what is the owner's to decide. CFactory's records are in `$CFACTORY_DATA`, or `~
 ## Each kind of news
 
 - **interrupted:** `cfactory --order ID '/resume'`.
-- **paused, no AI tool has credit:** wait 30 minutes (`sleep 1800` in the background), then resume.
+- **paused, no AI tool has credit:** resume at once: the model on this Mac needs no credit. If it pauses again,
+  that model could not start: see why with `cfactory --order ID '/monitor' | tail -20`, put it right if you can,
+  and resume every 5 minutes (`sleep 300` in the background).
 - **waiting for you:** ask the owner the question with its choices, and pass on their answer.
 - **no progress:** the model on this Mac has worked for long without changing a file. Answer at once, and
   with one look: `cfactory --order ID '/monitor' | tail -60`. If it gets closer, such as reading what the task needs
