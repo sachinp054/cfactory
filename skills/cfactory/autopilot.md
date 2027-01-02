@@ -14,6 +14,8 @@ time of day. Only the owner's own pause or stop, or an approval they drew, holds
 Implementation always begins with the model on this Mac, for every task: it is fast and costs nothing. Give a
 task to the next tool only when that model goes in circles or gets nowhere, never because the task looks hard.
 
+No tool is ever stopped by the clock. Never propose a time limit, not even a long one.
+
 ## Start
 
 1. Run `cfactory /help`, then `cfactory /orders`, and deal with every order that is not delivered or stopped.
@@ -27,11 +29,12 @@ task to the next tool only when that model goes in circles or gets nowhere, neve
   that model could not start: see why with `cfactory --order ID '/monitor' | tail -20`, put it right if you can,
   and resume every 5 minutes (`sleep 300` in the background).
 - **waiting for you:** ask the owner the question with its choices, and pass on their answer.
-- **no progress:** the model on this Mac has worked for long without changing a file. Answer at once, and
-  with one look: `cfactory --order ID '/monitor' | tail -60`. If it gets closer, such as reading what the task needs
-  or finding why a test fails, `cfactory --order ID '/keep'`: you are asked again later, and time does not
-  matter. If it circles, repeats itself, or reads far from the task, `cfactory --order ID '/switch'`: the next
-  tool takes over the same task, with what is done so far. Without an answer the factory switches by itself.
+- **no progress:** a tool has worked for long without changing a file, or shows no sign of work. The factory itself moves on
+  from one that goes in circles, so this is only a question. Answer at once, with one look:
+  `cfactory --order ID '/monitor' | tail -60`. `cfactory --order ID '/keep'` is the rule: reading, testing and
+  finding a cause are work, and time does not matter. Many tools print nothing until they end: keep them too
+  while their programs run (`ps`). `cfactory --order ID '/switch'` only when it says or reads the same again
+  and again, knows the cause and does not act on it, or is dead: the next tool takes over with what is done so far.
 - **failed:** repair it, below.
 - **delivered, stopped:** tell the owner in one line.
 

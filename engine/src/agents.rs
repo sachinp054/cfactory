@@ -19,12 +19,9 @@ use std::{fs, thread};
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub timeout_seconds: f64,
-    /// How long an AI tool may take over a whole step; `timeout_seconds` when not said.
+    /// How every tool is judged.
     #[serde(default)]
-    pub step_timeout_seconds: Option<f64>,
-    /// How long one small task may take.
-    #[serde(default = "quarter_hour")]
-    pub task_timeout_seconds: f64,
+    pub progress: Progress,
     /// For a level, the tools to try and in which order; all of them, as listed, for a level not here.
     #[serde(default)]
     pub order: HashMap<String, Vec<String>>,
@@ -43,9 +40,6 @@ pub struct Tool {
     #[serde(default)]
     pub models: HashMap<String, String>,
     pub exhausted: String,
-    /// A shorter limit for this tool, when it hangs more often than it is slow.
-    #[serde(default)]
-    pub timeout_seconds: Option<f64>,
     /// How to read what the tool prints; plain text when not said.
     #[serde(default)]
     pub output: String,
@@ -58,9 +52,6 @@ pub struct Tool {
     /// A model on this Mac: when it fails, that says nothing about the tools that ran out of credit.
     #[serde(default)]
     pub on_this_mac: bool,
-    /// Judged by what it gets done instead of by the clock.
-    #[serde(default)]
-    pub progress: Option<Progress>,
     /// Where it keeps its own state, the only folders outside the project it may use. Worked out from its name when not said.
     #[serde(default)]
     pub home: Vec<String>,
@@ -90,23 +81,38 @@ impl Tool {
     }
 }
 
-/// When a tool counts as getting nowhere. Only for one that prints a "claude-stream".
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// When a tool counts as getting nowhere. No tool is ever stopped by the clock while it works.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Progress {
-    /// Ask whether to go on after this many steps without a new change to a file, and again after as many more.
-    pub ask_after_steps: usize,
-    /// Move on after this many steps in a row that it had done before.
+    /// Move on after this many repeated steps since a file last changed: it goes in circles.
     pub end_after_repeats: usize,
-    /// Move on when it has printed nothing for this long.
-    pub end_after_silent_seconds: u64,
+    /// Ask whether to go on after this many steps since a file last changed, and again after as many more.
+    pub ask_after_steps: usize,
+    /// Ask as well when it printed and changed nothing for this long; with no answer by the next time, it is taken for dead.
+    pub ask_after_silent_seconds: u64,
 }
 
-/// (steps since a file was last changed in a new way, steps in a row that only repeat earlier ones)
+impl Default for Progress {
+    fn default() -> Self {
+        Progress { end_after_repeats: 10, ask_after_steps: 40, ask_after_silent_seconds: 600 }
+    }
+}
+
+/// A thought so long that it was cut off, before anything came of it, counts as this many repeated steps.
+const CUT_OFF: usize = 5;
+
+/// (steps since a file was last changed in a new way, how many of them it had done before), from a "claude-stream".
 pub fn getting_nowhere(printed: &str) -> (usize, usize) {
     let (mut quiet, mut repeats, mut edits, mut seen) = (0, 0, HashSet::new(), HashSet::new());
-    for event in printed.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["type"] == "assistant") {
-        for used in event["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") {
+    for event in printed.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        let parts = event["message"]["content"].as_array().into_iter().flatten();
+        if event["type"] == "user" {
+            let cut = parts.filter(|c| c["text"].as_str().is_some_and(|t| t.starts_with("Output token limit hit"))).count();
+            repeats += cut * CUT_OFF;
+            continue;
+        }
+        for used in parts.filter(|c| c["type"] == "tool_use") {
             let mut input = used["input"].clone();
             input.as_object_mut().and_then(|i| i.remove("description")); // the same command in other words
             let step = format!("{} {input}", used["name"]);
@@ -115,16 +121,15 @@ pub fn getting_nowhere(printed: &str) -> (usize, usize) {
                 seen.clear(); // running the tests again after a change is not repeating oneself
             } else {
                 quiet += 1;
-                repeats = if seen.insert(step) { 0 } else { repeats + 1 };
+                repeats += usize::from(!seen.insert(step));
             }
         }
     }
     (quiet, repeats)
 }
 
-fn quarter_hour() -> f64 {
-    900.0
-}
+/// For a run that is judged by its progress alone.
+pub const NO_LIMIT: f64 = u32::MAX as f64;
 
 /// Which tool and model gave a reply.
 pub struct Used {
@@ -309,7 +314,8 @@ fn prepare(command: &[String], project: &Path) -> Result<(i32, String), Halt> {
 }
 
 /// Added for a tool that takes over from another.
-const LEFT_BEHIND: &str = "Another tool began this and did not finish: the folder may hold its partial changes. Check them first.";
+const LEFT_BEHIND: &str = "Another tool began this and did not finish: the folder may hold its changes, and perhaps all of them. \
+Run the check before you read on. If it passes, look the changes over, commit them and you are done. If it fails, go on from that failure.";
 
 /// The reply of the first installed AI tool that manages it: one that fails for any reason is passed over.
 pub fn ask(
@@ -351,16 +357,12 @@ pub fn ask(
         let stands = fence.is_some();
         let command = fence.unwrap_or(command);
         let given = if at == 0 { prompt.to_string() } else { format!("{prompt}\n{LEFT_BEHIND}\n") };
-        let limit = match tool.progress {
-            Some(_) => f64::from(u32::MAX),
-            None => tool.timeout_seconds.unwrap_or(f64::MAX).min(config.timeout_seconds),
-        };
         let ready = match tool.before.is_empty() {
             true => Ok((0, String::new())),
             false => prepare(&tool.before, project),
         };
         let ran = match ready {
-            Ok((0, _)) => execute(Run::Args(&command), project, log, &|| stop(tool), limit, &given),
+            Ok((0, _)) => execute(Run::Args(&command), project, log, &|| stop(tool), config.timeout_seconds, &given),
             Ok((code, said)) => fs::write(log, &said).map(|_| (code, said)).map_err(Halt::from),
             Err(halt) => Err(halt),
         };
@@ -636,16 +638,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_can_have_a_shorter_limit_of_its_own() {
-        let folder = Scratch::new();
-        let mut slow = folder.tool("slow", "sleep 30");
-        slow["timeoutSeconds"] = serde_json::json!(0.3);
-        let tools = [slow, folder.tool("second", "sleep 1; echo saved")];
-        let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
-        let begun = Instant::now();
-        let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|_| None, &mut |_, _| Ok(())).unwrap().0;
-        assert_eq!(reply.trim(), "saved");
-        assert!(begun.elapsed() < Duration::from_secs(15));
+    fn thoughts_cut_off_count_as_going_in_circles() {
+        let cut = r#"{"type":"user","message":{"content":[{"type":"text","text":"Output token limit hit. Resume directly"}]}}"#;
+        assert_eq!(getting_nowhere(&format!("{cut}\n{cut}")), (0, 10));
     }
 
     #[test]
@@ -660,6 +655,8 @@ mod tests {
         assert_eq!(count(&[test("try"), test("again"), test("once more")]), (3, 2));
         assert_eq!(count(&[test("try"), edit("x"), test("try")]), (1, 0), "testing a change is progress");
         assert_eq!(count(&[edit("x"), edit("x"), edit("x")]), (2, 1), "the same change again is not");
+        let read = |file: &str| step("Read", serde_json::json!({"file_path": file}));
+        assert_eq!(count(&[read("a"), read("b"), read("a"), read("c"), read("b")]), (5, 2), "circles need not be in a row");
         assert_eq!(count(&["not json".into(), r#"{"type":"user"}"#.into()]), (0, 0));
     }
 

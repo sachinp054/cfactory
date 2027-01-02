@@ -28,7 +28,8 @@ a stronger model takes over at once, which is better than using up the time. Kee
 Run the command above yourself and fix what fails, in files outside your task too: nobody else will, and
 a failure that was there before you is still yours to fix. If the project has commands for types or lint,
 run those as well, since tests alone do not find such errors. Put every file you changed or added in the
-commit, then look at `git status`.
+commit, then look at `git status`. Commit as soon as the command above passes, before any wider checks: what those find goes
+in a second commit. Once you know the cause of a failure, make the change; do not go over it again.
 
 ## Reply
 

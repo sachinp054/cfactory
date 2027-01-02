@@ -1,7 +1,6 @@
 {
   "timeoutSeconds": 7200,
-  "stepTimeoutSeconds": 1800,
-  "taskTimeoutSeconds": 600,
+  "progress": { "endAfterRepeats": 10, "askAfterSteps": 40, "askAfterSilentSeconds": 600 },
   "order": {
     "implementation": ["local-quick", "codex", "agy", "claude", "local"],
     "local": ["local-quick", "codex", "agy", "claude"],
@@ -60,7 +59,6 @@
       "name": "local-quick",
       "command": ["config/commands.sh", "local_quick"],
       "before": ["config/commands.sh", "load"],
-      "progress": { "askAfterSteps": 25, "endAfterRepeats": 8, "endAfterSilentSeconds": 300 },
       "needs": "claude",
       "onThisMac": true,
       "output": "claude-stream",
@@ -75,7 +73,6 @@
       "name": "local",
       "command": ["config/commands.sh", "local"],
       "before": ["config/commands.sh", "load"],
-      "progress": { "askAfterSteps": 25, "endAfterRepeats": 8, "endAfterSilentSeconds": 300 },
       "needs": "claude",
       "onThisMac": true,
       "output": "claude-stream",
