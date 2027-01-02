@@ -462,13 +462,20 @@ fn command_allowed(commands: &Commands, settings: &Settings, line: &str, place: 
     commands.allows(settings, command, place)
 }
 
+/// Whether the terminal behind this input is gone. One that macOS has revoked is not reported as
+/// hung up, only as no longer a terminal. Its POLLNVAL proves nothing: a working /dev/tty gives that too.
+fn terminal_gone(fd: libc::c_int) -> bool {
+    let mut input = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let hung_up = unsafe { libc::poll(&mut input, 1, 0) } > 0 && input.revents & (libc::POLLHUP | libc::POLLERR) != 0;
+    hung_up || unsafe { libc::isatty(fd) } == 0
+}
+
 /// With its terminal gone, reading input spins for ever, so leave.
 fn leave_when_the_terminal_closes() {
     thread::spawn(|| {
         loop {
             thread::sleep(Duration::from_millis(500));
-            let mut input = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-            if unsafe { libc::poll(&mut input, 1, 0) } > 0 && input.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            if terminal_gone(0) {
                 std::process::exit(0);
             }
         }
@@ -1148,6 +1155,30 @@ mod tests {
         app.key(KeyCode::Enter, KeyModifiers::NONE);
         typed(&mut app, "/answer yes");
         assert_eq!(app.message, "/answer is not possible while the order is queued");
+    }
+
+    /// Left running, a screen whose terminal was revoked keeps a processor core busy until someone kills it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn knows_when_its_terminal_is_closed_or_revoked() {
+        unsafe extern "C" {
+            fn revoke(path: *const libc::c_char) -> libc::c_int;
+        }
+        let open = || {
+            let (mut ours, mut screen, none) = (0, 0, std::ptr::null_mut());
+            assert_eq!(unsafe { libc::openpty(&mut ours, &mut screen, none, none.cast(), none.cast()) }, 0);
+            (ours, screen)
+        };
+        let (ours, screen) = open();
+        assert!(!terminal_gone(screen));
+        unsafe { libc::close(ours) };
+        assert!(terminal_gone(screen), "closed");
+        let (ours, revoked) = open();
+        assert_eq!(unsafe { revoke(libc::ttyname(revoked)) }, 0);
+        assert!(terminal_gone(revoked), "revoked");
+        for fd in [screen, ours, revoked] {
+            unsafe { libc::close(fd) };
+        }
     }
 }
 
