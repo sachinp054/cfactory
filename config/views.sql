@@ -276,7 +276,8 @@ FROM last l JOIN event e USING (project, id, seq)
 WHERE l.status = 'running' AND e.event = 'tool.quiet';
 
 -- view: order
--- One order: a line for the whole, then one for each step, with its tasks under it.
+-- One order: a line for the whole, then one for each step, with its tasks under it: the one at hand,
+-- then those still to do, then those done.
 WITH chosen AS (SELECT * FROM facts WHERE id = :order AND project = :project),
 latest AS (
   SELECT s.position, s.title, s.step, c.status, c.project, c.id,
@@ -289,7 +290,9 @@ SELECT 'whole order' AS "step", status AS "state", time AS "time", '' AS "model"
        NULL AS _step, NULL AS _task
 FROM chosen
 UNION ALL
-SELECT coalesce(nullif(l.title, ''), l.step),
+SELECT coalesce(nullif(l.title, ''), l.step)
+    || coalesce((SELECT printf(' (%d of %d left)', sum(t.state != 'done'), count(*)) FROM task t
+                  WHERE (t.project, t.id, t.step) = (l.project, l.id, l.step) HAVING sum(t.state != 'done') > 0), ''),
   CASE e.event WHEN 'step.done' THEN 'done'
                WHEN 'step.failed' THEN 'failed'
                WHEN 'step.started' THEN iif(l.status = 'running', 'running', 'cut off')
@@ -315,7 +318,7 @@ SELECT '  ' || coalesce((SELECT mark || ' ' FROM badge b WHERE b.state = t.state
   CASE WHEN t.used != '' THEN t.used ELSE '(' || t.level || ')' END,
   NULL,
   t.detail,
-  l.position + t.n / 1000.0,
+  l.position + (CASE t.state WHEN 'done' THEN 200000 WHEN 'not started' THEN 100000 ELSE 0 END + t.n) / 1000000.0,
   t.step, t.n
 FROM task t JOIN latest l USING (project, id, step)
 )

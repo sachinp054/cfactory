@@ -445,10 +445,10 @@ mod tests {
         assert_eq!(
             shown[2..],
             [
-                "Check | ❌ failed | 0:02:10 |  |  | task 2 failed",
-                "  ✅ 1. one | ✅ done | 0:01:30 | local qwen |  | check passed: made it",
+                "Check (2 of 3 left) | ❌ failed | 0:02:10 |  |  | task 2 failed",
                 "  ❌ 2. two | ❌ failed | 0:00:30 | (local) |  | no luck",
                 "  ⚪ 3. three | ⚪ not started |  | (standard) |  | ",
+                "  ✅ 1. one | ✅ done | 0:01:30 | local qwen |  | check passed: made it",
             ]
         );
     }
