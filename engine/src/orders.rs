@@ -8,7 +8,7 @@ use crate::agents::{self, Config, Run, Tool};
 use crate::workflow::{self, Flow, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -569,6 +569,14 @@ impl Order {
         config.order.insert(level.to_string(), names);
         fs::remove_file(self.folder.join("verdict")).ok(); // said of an earlier call
         let looked = Cell::new(Looked { at: Instant::now(), asked: None });
+        let at_work = RefCell::new(String::new());
+        let begins = |tool: &Tool| {
+            if *at_work.borrow() == tool.name {
+                return None;
+            }
+            at_work.replace(tool.name.clone());
+            self.emit("tool.started", json!({"step": node.id, "tool": tool.name})).err()
+        };
         let (reply, used) = agents::ask(
             &config,
             level,
@@ -576,7 +584,7 @@ impl Order {
             prompt,
             &self.project,
             &log,
-            &|tool| self.stopped().or_else(|| self.nowhere(node, tool, &log, &looked).unwrap_or_else(Some)),
+            &|tool| begins(tool).or_else(|| self.stopped()).or_else(|| self.nowhere(node, tool, &log, &looked).unwrap_or_else(Some)),
             &mut |tool, reason| self.emit("tool.exhausted", json!({"step": node.id, "tool": tool, "reason": reason})),
         )?;
         self.emit("tool.used", json!({"step": node.id, "tool": used.tool, "model": used.model}))?;
@@ -738,7 +746,7 @@ impl Order {
             let taken = events[since..].iter().filter(|e| e["event"] == "step.done" && e["edge"] == edge.id.as_str()).count();
             let limit = edge.max_retries.unwrap_or(workflow::DEFAULT_RETRIES);
             if taken >= limit as usize {
-                return Err(Halt::Failed(format!("retry limit of {limit} reached")));
+                return Err(Halt::Failed(format!("retry limit of {limit} reached. {summary}").trim_end().to_string()));
             }
         }
         self.handover(node, outcome, summary)?;
@@ -1541,7 +1549,12 @@ mod tasks_tests {
             });
             assert_eq!(order.drive(&mut Order::use_tools).unwrap(), "completed");
         });
-        order.events().unwrap().into_iter().filter(|e| e["event"].as_str().unwrap().starts_with("tool.")).collect()
+        order
+            .events()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["event"].as_str().unwrap().starts_with("tool.") && e["event"] != "tool.started")
+            .collect()
     }
 
     #[test]

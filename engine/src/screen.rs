@@ -206,7 +206,8 @@ impl App {
                 let hidden = |name: &str| table.columns.iter().position(|c| c == name).map(|i| row[i].clone()).filter(|v| !v.is_empty());
                 let part = hidden("_step").map(|step| Part { step, task: hidden("_task"), name: row[0].trim().to_string() });
                 let place = Place { project: hidden("_project").map(Into::into), order: hidden("_order"), part };
-                return self.go(opens, place);
+                // A row may lead somewhere of its own.
+                return self.go(hidden("_opens").unwrap_or(opens), place);
             }
             at -= table.rows.len();
         }
@@ -232,6 +233,7 @@ impl App {
         };
         if command.run.is_empty() {
             let place = match command.keeps.as_str() {
+                "part" => here,
                 // A command typed out is about the whole order.
                 "order" => Place { part: None, ..here },
                 "project" => Place { project: here.project, ..Default::default() },
@@ -541,7 +543,7 @@ pub struct Command {
     /// The command that shows the order it starts.
     #[serde(default)]
     pub then: String,
-    /// How much of where you are it keeps: "project", "order" or nothing.
+    /// How much of where you are it keeps: "project", "order", "part" (its step or task too) or nothing.
     #[serde(default)]
     pub keeps: String,
     #[serde(default)]

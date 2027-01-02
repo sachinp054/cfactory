@@ -1,12 +1,13 @@
 // The factory on a phone. Lists come from the same views as the screen's commands.
-import { FormEvent, StrictMode, useCallback, useEffect, useState } from "react";
+import { FormEvent, ReactNode, StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
 type Table = { columns: string[]; rows: string[][] };
 type Action = { name: string; icon: string; usage: string; confirm: string; help: string };
 type View = { tables: Table[]; opens: string; actions: Action[] };
-type At = { c: string; project?: string; order?: string; step?: string; task?: string };
+type At = { c: string; project?: string; order?: string; step?: string; task?: string; name?: string };
+type Go = (to: At) => void;
 type Start = { projects: { name: string; path: string }[]; workflows: string[] };
 type Entry = { name: string; path: string; kind: string; size: number; changed: number };
 
@@ -24,8 +25,12 @@ async function ask<T>(url: string, body?: unknown): Promise<T> {
   return said;
 }
 
-const query = (of: Record<string, string | undefined>) =>
+const query = ({ name: _, ...of }: Record<string, string | undefined>) =>
   new URLSearchParams(Object.entries(of).filter((pair): pair is [string, string] => !!pair[1])).toString();
+
+/** The rows of a list by the names of their columns. */
+const named = (table?: Table) =>
+  (table?.rows ?? []).map((row) => Object.fromEntries(table!.columns.map((name, i) => [name, row[i] ?? ""])) as Record<string, string>);
 
 /** What was last answered to a question, asked again every few seconds while you look. */
 function useAnswer<T>(url: string, again = 0) {
@@ -84,13 +89,13 @@ function Card({ columns, row, open }: { columns: string[]; row: string[]; open?:
   );
 }
 
-function List({ at, go, back }: { at: At; go: (to: At) => void; back: () => void }) {
-  const { answer, error, load } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
+/** The things that can be done to an order, and what came of the last one. */
+function useActions(at: At, load: () => void, back: () => void) {
   const [said, setSaid] = useState("");
-
   const act = async (action: Action) => {
     let line = action.name;
     if (action.confirm && !window.confirm(action.confirm)) return;
+    if (action.name === "/stop" && !window.confirm("Stop this order? A stopped order cannot be carried on.")) return;
     if (action.usage.includes(" ")) {
       // It takes something after its name: advice may be left empty, a choice may not.
       const more = window.prompt(action.help);
@@ -103,28 +108,241 @@ function List({ at, go, back }: { at: At; go: (to: At) => void; back: () => void
     if (action.name === "/delete") back();
     else load();
   };
+  const buttons = (actions: Action[]) =>
+    actions.map((action) => (
+      <button key={action.name} className="action" onClick={() => act(action)}>
+        {action.icon} {action.name.slice(1)}
+      </button>
+    ));
+  return { said, buttons };
+}
+
+/** Words cut short until they are tapped. */
+function Long({ children }: { children: string }) {
+  const [open, setOpen] = useState(false);
+  if (!children) return null;
+  return (
+    <p className={open ? "long" : "long short"} onClick={() => setOpen(!open)}>
+      {children}
+    </p>
+  );
+}
+
+/** One line that leads somewhere: a mark, what it is, a few words more, and how long it took. */
+function Row({ mark, name, more, time, open }: { mark: string; name: string; more?: string; time?: string; open?: () => void }) {
+  return (
+    <button className="row" onClick={open} disabled={!open}>
+      <span className="mark">{mark}</span>
+      <span className="name">
+        {name}
+        {more && <small>{more}</small>}
+      </span>
+      <span className="time">{time}</span>
+      <span className="leads">{open ? "›" : ""}</span>
+    </button>
+  );
+}
+
+const markOf = (state: string) => state.split(" ")[0];
+const short = (time: string) => time.replace(/^0:/, "").replace(/^0(\d:)/, "$1");
+const AT_WORK = ["running", "trying again"];
+
+/** An order on one screen: what is going on now, then its steps. */
+function OrderPage({ at, go, back }: { at: At; go: Go; back: () => void }) {
+  const { answer, error, load } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
+  const { said, buttons } = useActions(at, load, back);
+  const [order, ...steps] = named(answer?.tables[0]);
+  if (!order) return <p className={error ? "error" : "quiet"}>{error || "Looking…"}</p>;
+  const actions = answer?.actions ?? [];
+  const these = (...names: string[]) => buttons(actions.filter((a) => names.includes(a.name)));
+  const now = steps.find((step) => step._state === "running");
+  const open = (step: Record<string, string>) => () =>
+    go({ c: step._opens || "/monitor", project: at.project, order: at.order, step: step._step, name: step._name });
+  // Straight to the task at hand; work on a step that came back is its task 0.
+  const live = (step: Record<string, string>) => () => {
+    const task = step._now ? step._now.split(".")[0] : Number(step._tasks) > 0 ? "0" : undefined;
+    go({ c: "/monitor", project: at.project, order: at.order, step: step._step, task, name: step._now || step._name });
+  };
+  const about = (step: Record<string, string>) => {
+    const left = Number(step._tasks) - Number(step._finished);
+    const parts = [
+      Number(step._tasks) > 0 && (left ? `${left} of ${step._tasks} tasks left` : `all ${step._tasks} tasks done`),
+      Number(step._round) > 1 && `round ${step._round}`,
+      !["done", "running", "not started"].includes(step._state) && step._state,
+    ];
+    return parts.filter(Boolean).join(" · ");
+  };
+  return (
+    <>
+      <h2>{order.detail}</h2>
+      <p className="quiet">
+        {order.state} · {short(order.time)}
+      </p>
+      {these("/answer", "/resume")}
+      {said && <pre className="said">{said}</pre>}
+      {error && <p className="error">{error}</p>}
+      {now && (
+        <div className="now">
+          <button onClick={live(now)}>
+            <em>NOW</em>
+            <strong>
+              {now._name}
+              {Number(now._round) > 1 && ` · round ${now._round}`}
+            </strong>
+            {now._now && <span>{now._now}</span>}
+            <small>{[order._tool, `${short(now.time)} on this step`, "tap to see it live"].filter(Boolean).join(" · ")}</small>
+          </button>
+          {!now._now && now._said && <Long>{`Sent back because: ${now._said}`}</Long>}
+          {order._asked && (
+            <p className="asked">
+              Is it getting anywhere? {order._asked}.<br />
+              {these("/keep", "/switch")}
+            </p>
+          )}
+        </div>
+      )}
+      {steps
+        .filter((step) => ["failed", "waiting for you"].includes(step._state))
+        .map((step) => (
+          <Long key={step._step}>{`${step._name} ${step._state === "failed" ? "failed" : "waits for you"}: ${step.detail}`}</Long>
+        ))}
+      <div className="rows">
+        {steps.map((step) => (
+          <Row
+            key={step._step}
+            mark={markOf(step.state)}
+            name={step._name}
+            more={about(step)}
+            time={step._state === "not started" ? "" : short(step.time)}
+            open={step._state === "not started" ? undefined : open(step)}
+          />
+        ))}
+      </div>
+      <details>
+        <summary>What was ordered</summary>
+        <p className="long">{order._said}</p>
+      </details>
+      <details>
+        <summary>More</summary>
+        <p className="quiet">
+          {at.order}
+          {order.cost !== "-" && ` · ${order.cost}`}
+        </p>
+        {these("/stop", "/delete")}
+        <button className="action" onClick={() => go({ c: "/monitor", project: at.project, order: at.order, name: "Whole log" })}>
+          📡 whole log
+        </button>
+      </details>
+    </>
+  );
+}
+
+/** The tasks of a step in their order: now, next, and those done folded away. */
+function TasksPage({ at, go }: { at: At; go: Go }) {
+  const { answer, error } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
+  const rows = named(answer?.tables[0]);
+  if (!answer) return <p className={error ? "error" : "quiet"}>{error || "Looking…"}</p>;
+  const tasks = rows.filter((row) => row._task !== "0");
+  const done = tasks.filter((row) => row._state === "done");
+  const next = tasks.filter((row) => row._state === "not started");
+  const now = rows.filter((row) => !["done", "not started"].includes(row._state));
+  const came = rows.filter((row) => row._task === "0" && row._state === "done");
+  const show = (list: typeof rows) => (
+    <div className="rows">
+      {list.map((row) => (
+        <Row
+          key={row._task}
+          mark={markOf(row.state)}
+          name={row.step}
+          more={[!["done", "not started"].includes(row._state) && row._state, row.model].filter(Boolean).join(" · ")}
+          time={short(row.time)}
+          open={
+            row._state === "not started"
+              ? undefined
+              : () => go({ c: "/monitor", project: at.project, order: at.order, step: row._step, task: row._task, name: row.step })
+          }
+        />
+      ))}
+    </div>
+  );
+  const part = (title: string, list: typeof rows): ReactNode =>
+    list.length > 0 && (
+      <>
+        <h3>{title}</h3>
+        {show(list)}
+      </>
+    );
+  return (
+    <>
+      <p className="quiet">
+        {done.length} of {tasks.length} done
+      </p>
+      <progress value={done.length} max={tasks.length || 1} />
+      {part(now.some((row) => AT_WORK.includes(row._state)) ? "Now" : "Stopped here", now)}
+      {part("Next", next)}
+      {part("After the review", came)}
+      {done.length > 0 && (
+        <details open={now.length + next.length === 0}>
+          <summary>Done ({done.length})</summary>
+          {show(done)}
+        </details>
+      )}
+    </>
+  );
+}
+
+const TAIL = 80;
+
+/** A log as it was written. A long one starts near its end, where the news is. */
+function Log({ lines }: { lines: string[] }) {
+  const [all, setAll] = useState(false);
+  const hidden = all ? 0 : Math.max(0, lines.length - TAIL);
+  return (
+    <>
+      {hidden > 0 && (
+        <button className="action" onClick={() => setAll(true)}>
+          Show {hidden} earlier lines
+        </button>
+      )}
+      <pre className="log">{lines.slice(hidden).join("\n")}</pre>
+    </>
+  );
+}
+
+/** One step or task: how it stands, who had a go at it, and what they did. */
+function PartPage({ at }: { at: At }) {
+  const { answer: tries } = useAnswer<View>(`/api/view?${query({ ...at, c: "/tries" })}`, 5000);
+  const { answer, error } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
+  const goes = named(tries?.tables[0]);
+  return (
+    <>
+      {goes.length > 0 && <h3>{goes.length > 1 ? `${goes.length} goes, the latest first` : "How it went"}</h3>}
+      {goes.map((go, i) => (
+        <div key={goes.length - i} className="go">
+          <strong>{go.result}</strong>
+          <small>{[go.who, short(go.time)].filter(Boolean).join(" · ")}</small>
+          <Long>{go.why}</Long>
+        </div>
+      ))}
+      <h3>What was done</h3>
+      {error && <p className="error">{error}</p>}
+      {!answer && !error && <p className="quiet">Looking…</p>}
+      {answer && <Log lines={(answer.tables[0]?.rows ?? []).map((row) => row[0])} />}
+    </>
+  );
+}
+
+function List({ at, go }: { at: At; go: Go }) {
+  const { answer, error } = useAnswer<View>(`/api/view?${query(at)}`, 5000);
 
   const opening = (columns: string[], row: string[]) => {
     const of = (name: string) => row[columns.indexOf(name)] || undefined;
     if (!answer?.opens) return undefined;
-    return () =>
-      go({
-        c: answer.opens,
-        project: of("_project") ?? at.project,
-        order: of("_order") ?? at.order,
-        step: of("_step"),
-        task: of("_task"),
-      });
+    return () => go({ c: answer.opens, project: of("_project") ?? at.project, order: of("_order") ?? at.order, name: of("what") });
   };
 
   return (
     <>
-      {answer?.actions.map((action) => (
-        <button key={action.name} className="action" onClick={() => act(action)}>
-          {action.icon} {action.name.slice(1)}
-        </button>
-      ))}
-      {said && <pre className="said">{said}</pre>}
       {error && <p className="error">{error}</p>}
       {!answer && !error && <p className="quiet">Looking…</p>}
       {answer?.tables.map((table, t) => {
@@ -135,12 +353,7 @@ function List({ at, go, back }: { at: At; go: (to: At) => void; back: () => void
             </p>
           );
         // One column is a log, to be read as it was written.
-        if (table.columns.filter((c) => !c.startsWith("_")).length === 1)
-          return (
-            <pre key={t} className="log">
-              {table.rows.map((row) => row[0]).join("\n")}
-            </pre>
-          );
+        if (table.columns.filter((c) => !c.startsWith("_")).length === 1) return <Log key={t} lines={table.rows.map((row) => row[0])} />;
         return table.rows.map((row, i) => <Card key={`${t}-${i}`} columns={table.columns} row={row} open={opening(table.columns, row)} />);
       })}
     </>
@@ -152,13 +365,22 @@ function Orders() {
   const at = trail[trail.length - 1];
   const back = () => setTrail((t) => (t.length > 1 ? t.slice(0, -1) : t));
   const go = (to: At) => (setTrail((t) => [...t, to]), window.scrollTo(0, 0));
+  const key = query(at);
   return (
     <>
       <header>
         {trail.length > 1 && <button onClick={back}>‹ Back</button>}
-        <h1>{trail.length > 1 ? (at.order ?? "Order") : "Orders"}</h1>
+        <h1>{trail.length === 1 ? "Orders" : at.c === "/show" ? "Order" : (at.name ?? "Order")}</h1>
       </header>
-      <List key={query(at)} at={at} go={go} back={back} />
+      {at.c === "/show" ? (
+        <OrderPage key={key} at={at} go={go} back={back} />
+      ) : at.c === "/tasks" ? (
+        <TasksPage key={key} at={at} go={go} />
+      ) : at.step ? (
+        <PartPage key={key} at={at} />
+      ) : (
+        <List key={key} at={at} go={go} />
+      )}
     </>
   );
 }

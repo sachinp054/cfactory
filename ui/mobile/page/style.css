@@ -34,6 +34,13 @@ header {
 h1 {
   font-size: 1.3rem;
 }
+header button {
+  flex: none;
+}
+header h1 {
+  min-width: 0;
+  font-size: 1.15rem;
+}
 button,
 input,
 select,
@@ -75,6 +82,114 @@ em {
   color: var(--quiet);
   font-style: normal;
 }
+h2 {
+  font-size: 1.15rem;
+  margin: 8px 0 0;
+}
+h2 + p {
+  margin: 2px 0 12px;
+}
+h3 {
+  font-size: 0.8rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--quiet);
+  margin: 18px 0 6px;
+}
+small {
+  display: block;
+  color: var(--quiet);
+  font-size: 0.8rem;
+}
+.rows {
+  background: var(--card);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 12px;
+  border-radius: 0;
+  text-align: left;
+}
+.row + .row {
+  border-top: 1px solid var(--back);
+}
+.name {
+  flex: 1;
+  min-width: 0;
+}
+.time {
+  color: var(--quiet);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.leads {
+  width: 0.6em;
+  color: var(--quiet);
+}
+.now,
+.go {
+  background: var(--card);
+  border-radius: 12px;
+  margin-bottom: 12px;
+}
+.now {
+  border: 2px solid var(--accent);
+}
+.now button:not(.action) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+}
+.now em {
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.now .long,
+.asked {
+  margin: 0;
+  padding: 0 14px 12px;
+}
+.now .action {
+  background: var(--back);
+  margin: 8px 8px 0 0;
+}
+.go {
+  padding: 10px 14px;
+  margin-bottom: 8px;
+}
+.go .long {
+  margin: 4px 0 0;
+}
+.long {
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+}
+.short {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+details {
+  margin-top: 12px;
+}
+summary {
+  padding: 12px 2px;
+  color: var(--quiet);
+}
 .action,
 .switch button {
   margin: 0 8px 10px 0;
@@ -86,7 +201,7 @@ em {
   color: var(--back);
   font-weight: 600;
 }
-button:disabled:not(.card) {
+button:disabled:not(.card, .row) {
   opacity: 0.5;
 }
 .on {
