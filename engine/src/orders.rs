@@ -543,9 +543,19 @@ impl Order {
         let log = self.new_log(&node.id);
         let mut config = self.settings.models()?;
         // A task is small: one that hangs is given up on much sooner than a whole step.
-        if node.details.contains_key("task") {
-            config.timeout_seconds = config.task_timeout_seconds;
+        config.timeout_seconds = if node.details.contains_key("task") {
+            config.task_timeout_seconds
+        } else {
+            config.step_timeout_seconds.unwrap_or(config.timeout_seconds)
+        };
+        let mut names = config.order.get(level).cloned().unwrap_or_else(|| config.tools.iter().map(|t| t.name.clone()).collect());
+        let tried: Vec<&str> = node.detail("tried").unwrap_or_default().split_whitespace().collect();
+        if names.iter().any(|name| !tried.contains(&name.as_str())) {
+            names.retain(|name| !tried.contains(&name.as_str()));
         }
+        let resting = resting(&self.events()?);
+        names.sort_by_key(|name| resting.contains(name)); // keeps the order otherwise
+        config.order.insert(level.to_string(), names);
         let (reply, used) = agents::ask(
             &config,
             level,
@@ -751,13 +761,39 @@ pub fn list(said: &Value) -> Option<Vec<Task>> {
     (!list.is_empty() && list.iter().all(|t| !t.title.trim().is_empty() && !t.what.trim().is_empty())).then_some(list)
 }
 
-/// Two goes at the task's own level, then one by a stronger model.
-fn levels(level: &str) -> [&str; 3] {
+/// One go at the task's own level, then by stronger models. Each go is for a tool that has not had one,
+/// so a task fails only when Claude, Codex, Antigravity and the model on this Mac have all tried.
+fn levels(level: &str) -> [&str; 4] {
     let next = match level {
         "local" | "fast" => "standard",
         _ => "strong",
     };
-    [level, level, next]
+    [level, next, "strong", "strong"]
+}
+
+/// The tools that broke this many times in a row go last for this many calls, then get another chance.
+const STRIKES: u32 = 2;
+const REST: u32 = 10;
+
+fn resting(events: &[Value]) -> Vec<String> {
+    // For each tool: how often in a row it broke, and the calls that others have answered since.
+    let mut broke: HashMap<&str, (u32, u32)> = HashMap::new();
+    for event in events {
+        let tool = event["tool"].as_str().unwrap_or_default();
+        match event["event"].as_str() {
+            Some("order.resumed") => broke.clear(), // someone may have put it right
+            Some("tool.exhausted") => {
+                let (times, since) = broke.entry(tool).or_default();
+                (*times, *since) = (*times + 1, 0);
+            }
+            Some("tool.used") => {
+                broke.remove(tool);
+                broke.values_mut().for_each(|(_, since)| *since += 1);
+            }
+            _ => {}
+        }
+    }
+    broke.into_iter().filter(|(_, (times, since))| *times >= STRIKES && *since < REST).map(|(tool, _)| tool.to_string()).collect()
 }
 
 /// Whether a check is one of the commands agents may run. It is run without a shell.
@@ -825,18 +861,26 @@ impl Order {
             self.emit("task.failed", about(json!({"reason": why})))?;
             return Err(Halt::Failed(format!("task {n} \"{}\": {why}", task.title)));
         }
-        let mut why = String::new();
+        let (mut why, mut tried) = (String::new(), String::new());
         for level in levels(&task.level) {
             let mut at = node.clone();
             at.details.insert("level".into(), level.into());
             at.details.insert("task".into(), n.into());
+            at.details.insert("tried".into(), tried.clone().into());
             let prompt = self.task_prompt(tasks, n, &why)?;
             let reply = agent(self, &at, &prompt);
             let events = self.events()?;
-            let used = events.iter().rev().take_while(|e| e["event"] != "task.started").find(|e| e["event"] == "tool.used");
+            let used = events
+                .iter()
+                .rev()
+                .take_while(|e| e["event"] != "task.started" && e["event"] != "task.retry")
+                .find(|e| e["event"] == "tool.used");
             let (tool, model) = used.map_or((Value::Null, Value::Null), |u| (u["tool"].clone(), u["model"].clone()));
+            tried = format!("{tried} {}", tool.as_str().unwrap_or_default());
             why = match reply {
                 Err(Halt::Failed(reason)) => reason,
+                // Others have had a go, so this is one more that did not work, not a reason to wait.
+                Err(Halt::OutOfCredit) if !tried.trim().is_empty() => std::mem::take(&mut why),
                 Err(halt) => return Err(halt),
                 Ok(reply) => match agents::answer(&reply, &["done".into(), "failed".into()]) {
                     None => format!("the reply did not end with the JSON line. It ended: {}", agents::tail(reply.trim(), 600)),
@@ -1336,9 +1380,9 @@ mod tasks_tests {
         let folder = Scratch::new();
         let order = order(&folder);
         let mut asked = vec![];
-        // The second task fails all three goes; the list reply comes first without a list.
+        // The second task fails all four goes; the list reply comes first without a list.
         let mut replies = vec![done("no list"), planned(), done("made one")];
-        replies.extend((0..3).map(|_| Err(Halt::Failed("broke".into()))));
+        replies.extend((0..4).map(|_| Err(Halt::Failed("broke".into()))));
         replies.reverse();
         let state = order.drive(&mut |_, node, prompt| {
             asked.push((node.id.clone(), node.detail("level").unwrap_or("-").to_string(), prompt.to_string()));
@@ -1346,7 +1390,7 @@ mod tasks_tests {
         });
         assert_eq!(state.unwrap(), "failed");
         let levels: Vec<&str> = asked[2..].iter().map(|a| a.1.as_str()).collect();
-        assert_eq!(levels, ["local", "standard", "standard", "strong"]);
+        assert_eq!(levels, ["local", "standard", "strong", "strong", "strong"]);
         assert!(asked[2].2.contains("make one") && !asked[2].2.contains("make two"));
         assert!(asked[3].2.contains("- one: made one"), "a task is told what was done before it");
 
@@ -1359,6 +1403,48 @@ mod tasks_tests {
         });
         assert_eq!(state.unwrap(), "completed");
         assert!(again[0].contains("make two") && again[0].contains("try harder"));
+    }
+
+    #[test]
+    fn a_task_fails_only_after_every_tool_has_had_a_go() {
+        let folder = Scratch::new();
+        let order = order(&folder);
+        // They answer and say that they could not do it, except the last, which has no credit.
+        let gives_up = r#"cat >/dev/null; echo '{"outcome": "failed", "summary": "too hard"}'"#;
+        folder.config(&[
+            folder.tool("a", gives_up),
+            folder.tool("b", gives_up),
+            folder.tool("c", gives_up),
+            folder.tool("d", "echo usage limit; exit 1"),
+        ]);
+        let mut planned = vec![planned(), done("no list")];
+        let state = order.drive(&mut |order, node, prompt| match planned.pop() {
+            Some(reply) => reply,
+            None => Order::use_tools(order, node, prompt),
+        });
+        assert_eq!(state.unwrap(), "failed");
+        let events = order.events().unwrap();
+        let tools = |kind: &str| -> Vec<String> {
+            let of_kind = events.iter().filter(|e| e["event"] == kind);
+            of_kind.map(|e| e["tool"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        assert_eq!((tools("tool.used"), tools("tool.exhausted")), (vec!["a".into(), "b".into(), "c".into()], vec!["d".to_string()]));
+        let failed = events.iter().find(|e| e["event"] == "task.failed").unwrap();
+        assert_eq!(failed["reason"], "too hard", "the real reason is kept");
+    }
+
+    #[test]
+    fn a_tool_that_keeps_breaking_goes_last_for_a_while() {
+        let broke = || json!({"event": "tool.exhausted", "tool": "slow"});
+        let used = |tool: &str| json!({"event": "tool.used", "tool": tool});
+        assert!(resting(&[broke(), used("slow"), broke()]).is_empty(), "only when it broke twice in a row");
+        let mut events = vec![broke(), used("other"), broke()];
+        assert_eq!(resting(&events), ["slow"]);
+        assert!(resting(&[events.clone(), vec![json!({"event": "order.resumed"})]].concat()).is_empty());
+        events.extend((0..REST).map(|_| used("other")));
+        assert!(resting(&events).is_empty(), "it gets another chance");
+        events.push(broke());
+        assert_eq!(resting(&events), ["slow"], "and one more failure is enough to rest it again");
     }
 
     #[test]

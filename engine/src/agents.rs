@@ -19,6 +19,9 @@ use std::{fs, thread};
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub timeout_seconds: f64,
+    /// How long an AI tool may take over a whole step; `timeout_seconds` when not said.
+    #[serde(default)]
+    pub step_timeout_seconds: Option<f64>,
     /// How long one small task may take.
     #[serde(default = "quarter_hour")]
     pub task_timeout_seconds: f64,
@@ -37,6 +40,9 @@ pub struct Tool {
     #[serde(default)]
     pub models: HashMap<String, String>,
     pub exhausted: String,
+    /// A shorter limit for this tool, when it hangs more often than it is slow.
+    #[serde(default)]
+    pub timeout_seconds: Option<f64>,
     /// How to read what the tool prints; plain text when not said.
     #[serde(default)]
     pub output: String,
@@ -214,7 +220,8 @@ pub fn ask(
             command.extend(allowed.iter().map(|line| format!("Bash({line})")));
         }
         let given = if at == 0 { prompt.to_string() } else { format!("{prompt}\n{LEFT_BEHIND}\n") };
-        let why = match execute(Run::Args(&command), project, log, stop, config.timeout_seconds, &given) {
+        let limit = tool.timeout_seconds.unwrap_or(f64::MAX).min(config.timeout_seconds);
+        let why = match execute(Run::Args(&command), project, log, stop, limit, &given) {
             Ok((code, printed)) => {
                 let model = model_in(&printed).or_else(|| tool.models.get(level).cloned()).unwrap_or_default();
                 let (ok, reply, said) = read_reply(tool, code, printed);
@@ -396,6 +403,19 @@ mod tests {
             assert_eq!(reply.trim(), "saved", "{broken}");
             assert!(folder.0.join("a.log.first").exists(), "what the broken one said is kept");
         }
+    }
+
+    #[test]
+    fn a_tool_can_have_a_shorter_limit_of_its_own() {
+        let folder = Scratch::new();
+        let mut slow = folder.tool("slow", "sleep 30");
+        slow["timeoutSeconds"] = serde_json::json!(0.3);
+        let tools = [slow, folder.tool("second", "sleep 1; echo saved")];
+        let config: Config = serde_json::from_value(serde_json::json!({"timeoutSeconds": 20, "tools": tools})).unwrap();
+        let begun = Instant::now();
+        let reply = ask(&config, "fast", &[], "", &folder.0, &folder.0.join("a.log"), &|| false, &mut |_| Ok(())).unwrap().0;
+        assert_eq!(reply.trim(), "saved");
+        assert!(begun.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 {
   "timeoutSeconds": 7200,
-  "taskTimeoutSeconds": 900,
+  "stepTimeoutSeconds": 1800,
+  "taskTimeoutSeconds": 600,
   "order": {
     "local": ["local-quick", "agy", "codex", "claude"],
     "fast": ["agy", "codex", "claude", "local"],
@@ -51,6 +52,7 @@
     {
       "name": "local-quick",
       "command": ["config/commands.sh", "local_quick"],
+      "timeoutSeconds": 300,
       "needs": "claude",
       "onThisMac": true,
       "output": "claude-stream",
@@ -62,6 +64,7 @@
     {
       "name": "local",
       "command": ["config/commands.sh", "local"],
+      "timeoutSeconds": 900,
       "needs": "claude",
       "onThisMac": true,
       "output": "claude-stream",

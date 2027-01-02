@@ -111,15 +111,19 @@ commit_asked() {
 # reply must never be read as the real one. What it did goes beside the step's log, for you to read.
 # It may not write in .git, where a hook it planted would run outside its sandbox. A step asks for
 # its commit in a file instead, and the commit is made here, with hooks off.
+ask=.cfactory/commit
+how_to_commit() {
+  printf '\nYou cannot write in .git. To commit, write the file %s: the message on the first line, then one changed file a line. It is committed when you finish.\n' "$ask"
+}
+
 ai_codex() {
-  ask=.cfactory/commit
   rm -f "$ask"
   log=$(mktemp) && said=$(mktemp) || exit 1
   trap 'rm -f "$log" "$said"' EXIT
   did=${CFACTORY_LOG:+$CFACTORY_LOG.did}
   {
     cat
-    printf '\nYou cannot write in .git. To commit, write the file %s: the message on the first line, then one changed file a line. It is committed when you finish.\n' "$ask"
+    how_to_commit
   } | codex exec --json -o "$said" --sandbox workspace-write --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
   code=$?
   if [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
@@ -136,14 +140,21 @@ ai_codex() {
   exit "$code"
 }
 
-# Antigravity takes its prompt as part of a flag, not on stdin. It can edit and search, but refuses
-# shell commands when nobody can approve them; that is reported as a failure, so the next tool takes over.
+# Antigravity takes its prompt as part of a flag, not on stdin. One command that nobody can approve ends
+# its whole turn, so it may run any, but like Codex only in its sandbox: no network, and no writing in .git
+# or outside the project. What is denied is refused to it in words, and it carries on.
+agy_settings='{"permissions":{"allow":["command(*)"],"deny":["unsandboxed(*)","command(git push)","command(git push *)"]}}'
 ai_agy() {
-  prompt=$(cat)
-  out=$(agy "$@" --mode=accept-edits --print-timeout=0 -p="$prompt" 2>&1)
+  rm -f "$ask"
+  prompt=$(cat; how_to_commit)
+  out=$(agy "$@" --sandbox --settings "$agy_settings" --mode=accept-edits --print-timeout=0 -p="$prompt" 2>&1)
   code=$?
+  case $out in *"agy: no output produced"*) code=3 ;; esac
+  if [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
+    out="the commit asked for could not be made"
+    code=3
+  fi
   printf '%s\n' "$out"
-  case $out in *"agy: no output produced"*) exit 3 ;; esac
   exit "$code"
 }
 
