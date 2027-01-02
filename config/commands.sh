@@ -107,13 +107,21 @@ commit_asked() {
     echo "$files" | git -c core.hooksPath=/dev/null commit -q -m "$message" --pathspec-from-file=-
 }
 
-# Codex, with only its reply passed on: what it logs on the way repeats the prompt, whose example
+# Codex, in its workspace-write sandbox, where a reviewer of its own decides what may run outside it
+# (--approve-for-me sets both), and with only its reply passed on: what it logs on the way repeats the prompt, whose example
 # reply must never be read as the real one. What it did goes beside the step's log, for you to read.
 # It may not write in .git, where a hook it planted would run outside its sandbox. A step asks for
 # its commit in a file instead, and the commit is made here, with hooks off.
 ask=.cfactory/commit
 how_to_commit() {
   printf '\nYou cannot write in .git. To commit, write the file %s: the message on the first line, then one changed file a line. It is committed when you finish.\n' "$ask"
+}
+
+# A sandbox blocks local ports and browsers, so tests that need them fail there whatever the work is like.
+# The factory runs a task's own check itself, outside any sandbox, and that decides.
+when_blocked() {
+  printf '\nYour commands run in a sandbox. It blocks local ports and browsers, often with EPERM or "operation not permitted". %s\n' "$1"
+  printf 'A command that stays blocked says nothing about the work, so it is no reason to answer "failed" or to call the work faulty. Finish and check everything else, then name it in your summary as "blocked by the sandbox: COMMAND". Never say that it passed.\n'
 }
 
 ai_codex() {
@@ -124,7 +132,8 @@ ai_codex() {
   {
     cat
     how_to_commit
-  } | codex exec --json -o "$said" --sandbox workspace-write --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
+    when_blocked 'When that stops a test, build or check you need, run the same command again at once and ask for it to run outside the sandbox: such requests are reviewed and usually allowed. Ask for nothing else that way.'
+  } | codex exec --json -o "$said" --approve-for-me --web-search live --skip-git-repo-check "$@" - >"${did:-$log}" 2>"$log"
   code=$?
   if [ "$code" -eq 0 ] && [ -f "$ask" ] && ! commit_asked "$ask"; then
     echo "the commit asked for could not be made" >"$log"
@@ -146,7 +155,7 @@ ai_codex() {
 agy_settings='{"permissions":{"allow":["command(*)"],"deny":["unsandboxed(*)","command(git push)","command(git push *)"]}}'
 ai_agy() {
   rm -f "$ask"
-  prompt=$(cat; how_to_commit)
+  prompt=$(cat; how_to_commit; when_blocked 'You cannot run anything outside it.')
   out=$(agy "$@" --sandbox --settings "$agy_settings" --mode=accept-edits --print-timeout=0 -p="$prompt" 2>&1)
   code=$?
   case $out in *"agy: no output produced"*) code=3 ;; esac

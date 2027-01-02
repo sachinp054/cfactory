@@ -75,8 +75,10 @@ From a script or another folder: `cfactory --project app "/order NAME what you w
 > `~/.cfactory/allow.json`) prevents accidents; it is **not a security boundary**. An agent that can edit files and
 > run `npm test` or `cargo test` can run anything it writes. Only give CFactory projects and orders you trust.
 
-- Codex runs any command inside its own sandbox and cannot write in `.git`; its commits are made for it,
-  with git hooks off.
+- Codex and agy run commands inside their own sandboxes and cannot write in `.git`; their commits are made for
+  them, with git hooks off. A test that needs a local port or a browser is blocked there. Codex then asks to run
+  it outside, which its own automatic reviewer decides; agy cannot. What stays blocked is reported as blocked,
+  not as failed, and the factory runs each task's check itself.
 - The autopilot's Claude Code asks you before it acts in your name. That stops mistakes, not a determined agent.
 - Before an order touches a git project, its files (ignored ones apart) are saved as `refs/cfactory/ORDER`.
   See what changed with `git diff refs/cfactory/ORDER`, and bring a file back with
